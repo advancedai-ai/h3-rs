@@ -674,3 +674,19 @@ State and invariants only; the reasoning is in `docs/design.md`.
 - The tiny configs (`*Config::tiny*`) form one pipeline: `h3 serve --synthetic`
   and the checker run them end to end, and `config::tests::tiny_models_agree`
   pins their channel counts to each other. Change them together.
+- Releases: semantic-release (`.releaserc.json`, tooling pinned in
+  `package.json`) runs on every push to `main` (`release.yml`). Conventional
+  Commits decide the version (`feat` minor, `fix` / `perf` / `revert` patch,
+  `!` or a `BREAKING CHANGE:` footer minor while the major is 0, everything
+  else releases nothing); the repo squash-merges, so the **PR title** is the
+  commit and the `pr-title` check enforces the form. It tags `vX.Y.Z` and
+  writes the notes into a draft GitHub release; the binaries are then built
+  from the tag with the version stamped into the checkout
+  (`scripts/release/stamp-version.sh`: Cargo.toml / Cargo.lock in git stay at
+  0.1.0, nothing is pushed back to `main`, `h3 --version` is the tag)
+  and attached, and the draft is published only when every asset is there.
+  Assets: `h3-<version>-x86_64-linux-cuda12.tar.gz` (CUDA 12.8 + WebGPU + CPU, built on ubuntu-22.04 for its glibc) and `…-cuda13.tar.gz` (CUDA 13 + WebGPU + CPU); no macOS / AMD build until `h3 check` has passed there, each with a `.sha256`. The container image is not versioned by it: a tag pushed with the workflow token does not trigger `container.yml`. A failed build job is
+  re-run from the Actions tab; a new push would release the next version and
+  strand the draft. A repo with no `vX.Y.Z` tag makes the workflow stop
+  rather than release 1.0.0: tag the current version once. Untested until
+  the first release runs; the first one is the test.

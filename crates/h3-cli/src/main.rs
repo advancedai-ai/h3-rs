@@ -40,6 +40,7 @@ mod worker;
 #[derive(Parser)]
 #[command(
     name = "h3",
+    version,
     about = "MiniMax H3 video + audio generation on CPU, WebGPU or CUDA"
 )]
 struct Cli {
