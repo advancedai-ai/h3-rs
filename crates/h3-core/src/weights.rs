@@ -11,7 +11,7 @@ use crate::{
     config::{
         AudioVaeConfig, H3Config, Qwen3VlConfig, TaeH3Config, UpscalerConfig, VideoVaeConfig,
     },
-    quant::{Nvfp4, Q4, Q8, Stored},
+    quant::{Nvfp4, Q4, Q8, Stored, NVFP4_GROUP},
     rng::Rng,
 };
 use std::collections::HashMap;
@@ -35,12 +35,17 @@ pub trait WeightSource {
     }
     /// The linear `key` (no `.weight`) if the checkpoint stores it quantized
     /// (`<key>.weight.q8` / `.q4` + `.scale` [+ `.zero`], see [`crate::export`],
-    /// or the Trim NVFP4 triple `<nvfp4 module>::_nvfp4_weight` / `_scale` /
-    /// `_alpha`); `None` for a plain tensor.
+    /// the Trim NVFP4 triple `<nvfp4 module>::_nvfp4_weight` / `_scale` /
+    /// `_alpha`, or the Diffusers / ModelOpt NVFP4 triple `<key>.weight` U8
+    /// codes + `<key>.weight_scale` + `<key>.weight_scale_2`); `None` for a
+    /// plain tensor.
     fn stored(&self, _key: &str) -> Result<Option<Stored>> {
         Ok(None)
     }
     /// Whether the linear `key` (no `.weight`) is present, plain or quantized.
+    /// A ModelOpt NVFP4 linear needs no extra clause here: its plain
+    /// `<key>.weight` tensor is present (U8 codes), so the first clause
+    /// already covers it — only [`WeightSource::stored`] needs the new form.
     fn has_linear(&self, key: &str) -> bool {
         self.contains(&format!("{key}.weight"))
             || self.contains(&format!("{key}.weight.q8"))
@@ -393,6 +398,61 @@ impl WeightSource for SafetensorsDir {
             return Ok(Some(Stored::Nvfp4(Nvfp4::from_stored(
                 &data, sdata, alpha, rows, cols, false,
             ))));
+        }
+        // Diffusers / NVIDIA ModelOpt NVFP4 (FastVideo's FastH3 V1/V2 NVFP4
+        // repos): a plain `{key}.weight` U8 `[rows, cols/2]` of E2M1 codes,
+        // `{key}.weight_scale` F8_E4M3 `[rows, cols/16]` row-major
+        // (unswizzled — unlike the Trim file's 128-row-blocked scales, so
+        // this feeds `Nvfp4::from_unswizzled`, not `from_stored`),
+        // `{key}.weight_scale_2` F32 per-tensor scale (the `alpha`), and
+        // `{key}.input_scale` F32 (a calibration activation scale).
+        //
+        // Decisions, all deliberate (Wave 5, 2026-12-03):
+        // - Nibble order: the even column is the LOW nibble
+        //   (`first_high == false`) — ModelOpt / torchao `float4_e2m1fn_x2`
+        //   / FlashInfer / vLLM convention, corroborated against
+        //   `ml_dtypes.float4_e2m1fn` by independent dequantizers; do NOT
+        //   copy the ComfyUI path's `first_high = true`. The in-pod parity
+        //   check against the bf16 twin (wave 5 report) confirms it
+        //   empirically: low-first matches at 4-bit error, high-first does not.
+        // - `input_scale` is read for nothing: the W4A16 path (the default,
+        //   weights expanded per GEMM) ignores activation scales, and the
+        //   opt-in W4A4 path (`H3_NVFP4_A4=1`) computes its own per-call
+        //   activation scales from the activation maximum, as it does for
+        //   the Trim / ComfyUI files. It is therefore not required to be
+        //   present; only the two scales the dequant actually uses are.
+        // - The VAE decoder is out of scope: `generate()` only takes the
+        //   VAE from `--variant-dir/vae` when the variant's `nvfp4` flag is
+        //   set, and the fasth3-v1/v2 presets leave it false, so the VAE
+        //   stays the base bf16 one and the ModelOpt repo's `vae/` NVFP4
+        //   decoder blocks are never read by this change.
+        // A U8 `{key}.weight` WITHOUT a `.weight_scale` companion falls
+        // through to `Ok(None)` (a plain tensor, shape-checked by `get`),
+        // so an unknown U8 layout still fails exactly as before.
+        let wname = format!("{key}.weight");
+        if self.contains_raw(&wname) {
+            let (dt, shape, data) = self.bytes(&wname)?;
+            if dt == Dtype::U8 && shape.len() == 2 {
+                let (rows, cols) = (shape[0], 2 * shape[1]);
+                let sname = format!("{key}.weight_scale");
+                if self.contains_raw(&sname) {
+                    let (sdt, sshape, sdata) = self.raw(&sname)?;
+                    if cols % NVFP4_GROUP != 0
+                        || sdt != Dtype::F8_E4M3
+                        || sshape.len() != 2
+                        || sshape[0] != rows
+                        || sshape[1] != cols / NVFP4_GROUP
+                    {
+                        return Err(bad(format!(
+                            "modelopt nvfp4 scales are {sdt:?} {sshape:?} for codes {shape:?}"
+                        )));
+                    }
+                    let alpha = self.scalar(&format!("{key}.weight_scale_2"))?;
+                    return Ok(Some(Stored::Nvfp4(Nvfp4::from_unswizzled(
+                        &data, sdata, alpha, rows, cols, false,
+                    ))));
+                }
+            }
         }
         Ok(None)
     }
@@ -1451,6 +1511,103 @@ mod tests {
                 .iter()
                 .all(|v| (v - 1.0).abs() <= 0.1)
         );
+    }
+
+    #[test]
+    fn modelopt_nvfp4_stored() {
+        // A Diffusers / ModelOpt NVFP4 linear: 4 rows x 32 cols, codes U8
+        // [4, 16], row-major E4M3 scales [4, 2], F32 `weight_scale_2` and
+        // `input_scale` scalars — plus a bare U8 weight with no companions,
+        // which must fall through to `None` (a plain tensor).
+        let dir = std::env::temp_dir().join(format!("h3-mo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut codes = vec![0u8; 4 * 16];
+        codes[0] = 0x32; // row 0, cols 0/1: codes 2 (1.0) / 3 (1.5)
+        codes[8] = 0x07; // row 0, cols 16/17: codes 7 (6.0) / 0
+        let scales = vec![0x38u8, 0x40, 0x38, 0x38, 0x38, 0x38, 0x38, 0x38];
+        let alpha = 0.5f32.to_le_bytes().to_vec();
+        let iscale = 2.0f32.to_le_bytes().to_vec();
+        let bare = vec![7u8; 8];
+        safetensors::serialize_to_file(
+            [
+                (
+                    "transformer_blocks.0.ff.net.0.proj.weight",
+                    safetensors::tensor::TensorView::new(
+                        safetensors::Dtype::U8,
+                        vec![4, 16],
+                        &codes,
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "transformer_blocks.0.ff.net.0.proj.weight_scale",
+                    safetensors::tensor::TensorView::new(
+                        safetensors::Dtype::F8_E4M3,
+                        vec![4, 2],
+                        &scales,
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "transformer_blocks.0.ff.net.0.proj.weight_scale_2",
+                    safetensors::tensor::TensorView::new(
+                        safetensors::Dtype::F32,
+                        vec![],
+                        &alpha,
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "transformer_blocks.0.ff.net.0.proj.input_scale",
+                    safetensors::tensor::TensorView::new(
+                        safetensors::Dtype::F32,
+                        vec![],
+                        &iscale,
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "bare.weight",
+                    safetensors::tensor::TensorView::new(
+                        safetensors::Dtype::U8,
+                        vec![2, 4],
+                        &bare,
+                    )
+                    .unwrap(),
+                ),
+            ],
+            None,
+            &dir.join("m.safetensors"),
+        )
+        .unwrap();
+        let src = SafetensorsDir::open(&dir).unwrap();
+        assert!(src.has_linear("transformer_blocks.0.ff.net.0.proj"));
+        match src.stored("transformer_blocks.0.ff.net.0.proj").unwrap() {
+            Some(Stored::Nvfp4(q)) => {
+                assert_eq!((q.rows, q.cols, q.alpha), (4, 32, 0.5));
+                assert!(!q.first_high);
+                let d = q.dequantize();
+                // Row 0, group 0 scale 1.0, alpha 0.5: 1.0 * 1.0 * 0.5.
+                assert_eq!(d[0], 0.5);
+                assert_eq!(d[1], 0.75);
+                // Row 0, group 1 scale 2.0: 6.0 * 2.0 * 0.5.
+                assert_eq!(d[16], 6.0);
+                assert_eq!(d[17], 0.0);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            missing(
+                &src,
+                &[(
+                    "transformer_blocks.0.ff.net.0.proj.weight".into(),
+                    vec![4, 32]
+                )]
+            )
+            .is_empty()
+        );
+        assert!(src.stored("bare").unwrap().is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
