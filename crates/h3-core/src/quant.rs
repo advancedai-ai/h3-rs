@@ -28,8 +28,9 @@ pub enum WeightQuant {
         hqq: bool,
         ffn_only: bool,
     },
-    /// NVFP4 as stored by the Trim checkpoint (FP4 E2M1 codes, 16-column
-    /// E4M3 scales, one f32 alpha per tensor). Only loaded, never made here.
+    /// NVFP4 as stored by the Trim checkpoint or a Diffusers / ModelOpt
+    /// NVFP4 checkpoint (FP4 E2M1 codes, 16-column E4M3 scales, one f32
+    /// alpha per tensor). Only loaded, never made here.
     Nvfp4,
     /// MXFP8 W8A8 ([`Mxfp8`]): E4M3 weights *and* activations with one E8M0
     /// scale per 32 input columns, the block GEMMs on FP8 tensor cores
@@ -485,6 +486,9 @@ pub const NVFP4_GROUP: usize = 16;
 
 /// A `[rows, cols]` matrix as NVFP4: one E2M1 code per weight, an E4M3 scale
 /// per 16 columns, one f32 `alpha` per tensor. `w = code · e4m3(scale) · alpha`.
+/// Two on-disk forms feed this type: the Trim checkpoint's swizzled scales
+/// ([`Nvfp4::from_stored`]) and Diffusers / ModelOpt's row-major scales
+/// ([`Nvfp4::from_unswizzled`]); both are unswizzled row-major once here.
 #[derive(Debug, Clone)]
 pub struct Nvfp4 {
     /// Two codes per byte, `[rows, cols / 2]`: column `2i` in the low nibble
@@ -614,12 +618,30 @@ impl Nvfp4 {
         cols: usize,
         first_high: bool,
     ) -> Self {
+        let scales = Self::unswizzle_scales(swizzled_scales, rows, cols / NVFP4_GROUP);
+        Self::from_unswizzled(packed, &scales, alpha, rows, cols, first_high)
+    }
+
+    /// From row-major (unswizzled) E4M3 scales `[rows, cols / 16]`: the
+    /// Diffusers / NVIDIA ModelOpt NVFP4 layout (`{key}.weight` U8 codes +
+    /// `{key}.weight_scale` F8_E4M3 + `{key}.weight_scale_2` F32 alpha).
+    /// Nibble order is the caller's decision: ModelOpt packs the even column
+    /// in the low nibble (`first_high == false`), the same convention as
+    /// FlashInfer and torchao's `float4_e2m1fn_x2`; ComfyUI packs it high.
+    pub fn from_unswizzled(
+        packed: &[u8],
+        scales: &[u8],
+        alpha: f32,
+        rows: usize,
+        cols: usize,
+        first_high: bool,
+    ) -> Self {
         assert_eq!(packed.len(), rows * cols / 2);
         assert_eq!(cols % NVFP4_GROUP, 0);
-        let scales = Self::unswizzle_scales(swizzled_scales, rows, cols / NVFP4_GROUP);
+        assert_eq!(scales.len(), rows * (cols / NVFP4_GROUP));
         Self {
             packed: packed.to_vec(),
-            scales,
+            scales: scales.to_vec(),
             alpha,
             rows,
             cols,
@@ -1263,6 +1285,48 @@ mod tests {
         assert_eq!(e4m3_to_f32(0x01), 2f32.powi(-9));
         assert_eq!(E2M1[7], 6.0);
         assert_eq!(E2M1[9], -0.5);
+    }
+
+    #[test]
+    fn modelopt_nvfp4_dequantizes_unswizzled() {
+        // 2 rows x 32 cols, row-major E4M3 scales [2, 2], alpha 0.25.
+        // Row 0, group 0 scale 1.0 (0x38), group 1 scale 2.0 (0x40);
+        // row 1 both scales 0.5 (0x30).
+        let (rows, cols) = (2usize, 32usize);
+        let mut packed = vec![0u8; rows * cols / 2];
+        // Row 0, col 0 (low nibble of byte 0) = code 2 (1.0), col 1 = code 3 (1.5);
+        // row 0, col 16 (low nibble of byte 8) = code 7 (6.0).
+        packed[0] = 0x32;
+        packed[8] = 0x07;
+        // Row 1, col 0 = code 9 (-0.5).
+        packed[16] = 0x09;
+        let scales = vec![0x38u8, 0x40, 0x30, 0x30];
+        let q = Nvfp4::from_unswizzled(&packed, &scales, 0.25, rows, cols, false);
+        assert!(!q.first_high);
+        let d = q.dequantize();
+        assert_eq!(d.len(), rows * cols);
+        assert_eq!(d[0], 1.0 * 1.0 * 0.25);
+        assert_eq!(d[1], 1.5 * 1.0 * 0.25);
+        assert_eq!(d[16], 6.0 * 2.0 * 0.25);
+        assert_eq!(d[32], -0.5 * 0.5 * 0.25);
+        assert_eq!(d[2], 0.0);
+        // `from_stored` still unswizzles: the same bytes through the Trim
+        // path must give the same dequantized matrix when the scales are
+        // laid out swizzled for a 128-row pad.
+        let mut sw = vec![0u8; 128 * 4];
+        for (r, g, v) in [(0usize, 0usize, 0x38u8), (0, 1, 0x40), (1, 0, 0x30), (1, 1, 0x30)] {
+            let (i0, rem) = (r / 128, r % 128);
+            let (i3, i2) = (rem / 32, rem % 32);
+            let (i1, i4) = (g / 4, g % 4);
+            sw[Nvfp4::swizzled_index(i0, i1, i2, i3, i4, 1)] = v;
+        }
+        let packed128 = {
+            let mut p = vec![0u8; 128 * cols / 2];
+            p[..packed.len()].copy_from_slice(&packed);
+            p
+        };
+        let qt = Nvfp4::from_stored(&packed128, &sw, 0.25, 128, cols, false);
+        assert_eq!(qt.dequantize()[..rows * cols], d[..]);
     }
 
     #[test]
