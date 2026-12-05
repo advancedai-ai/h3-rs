@@ -131,6 +131,21 @@ of the reference (`cargo test -p h3-model --test parity`, `-p h3-text --test
 parity`); the clips themselves match their prompts
 (`docs/runs/2026-11-06-vast-a6000-first-gpu/*.png`).
 
+## Install
+
+Prebuilt Linux x86_64 binaries are attached to every [GitHub release](https://github.com/zaitrarrio/h3-rs/releases),
+with release notes and a `.sha256` per file. Pick the CUDA generation your driver supports
+(12.8 needs R570+); the CUDA libraries are loaded at run time, and the WebGPU and CPU backends
+are in the same binary.
+
+```bash
+tar -xzf h3-<version>-x86_64-linux-cuda12.tar.gz
+./h3-<version>-x86_64-linux-cuda12/h3 --version
+```
+
+Versions come from Conventional Commit PR titles (`feat:`, `fix:`, `perf:`, `!` for breaking) through
+semantic-release; `docs/` and `chore:` changes release nothing.
+
 ## Use
 
 ```bash
