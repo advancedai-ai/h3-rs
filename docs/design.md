@@ -110,7 +110,7 @@ the final latents at ~3e-7; widening the retained set by one chunk moves
 chunk 4 by 5e-3, so the test sees the mask. `h3 check` runs a tiny chunked
 rollout dense, streamed (exactly equal to resident), `--qk8` and `--pv8`.
 
-GPU round (nothing measured yet): the tree on the EU volume at
+Measured on an RTX PRO 6000 Server Edition (`docs/runs/2026-12-08-runpod-pro6000-longlive-h3`): the bf16 rollout is 28.4 s of denoise, about 1.2 s per chunk's three evaluations, the first one of each chunk twice the others since it also writes the previous chunk at clock 0.999; MXFP8 + FP8 P·V + the fast VAE make the 5.2 s clip in 23.0 s after the prompt. The commands, with the tree on the EU volume at
 `/workspace/weights/longlive-h3/`, beside h3-base's text encoder,
 tokenizer and VAEs:
 
