@@ -41,7 +41,7 @@ mod worker;
 #[command(
     name = "h3",
     version,
-    about = "MiniMax H3 video + audio generation on CPU, WebGPU or CUDA"
+    about = "MiniMax H3 video + audio generation on CPU, WebGPU, CUDA or Metal"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -55,6 +55,9 @@ enum BackendKind {
     Cpu,
     Wgpu,
     Cuda,
+    /// Native Apple Metal (macOS only; explicit selection only — Auto
+    /// never picks it until `h3 check --backend metal` passes on a Mac).
+    Metal,
 }
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
@@ -583,6 +586,17 @@ macro_rules! with_backend {
                 #[cfg(not(any(feature = "cuda", feature = "cuda-13")))]
                 {
                     bail!("built without CUDA: cargo build --release --features cuda")
+                }
+            }
+            BackendKind::Metal => {
+                #[cfg(feature = "metal")]
+                {
+                    let $be = h3_metal::Metal::new().map_err(|e| anyhow!("{e}"))?;
+                    $body
+                }
+                #[cfg(not(feature = "metal"))]
+                {
+                    bail!("built without Metal: cargo build --release --features metal (macOS only)")
                 }
             }
         }
@@ -1244,10 +1258,11 @@ fn check<B: Backend>(
 ) -> Result<()> {
     println!("{}", be.name());
     // bf16 activations on CUDA: ~3 significant digits per op; f16 weight
-    // storage on WebGPU: ~3 digits in the partial sums.
+    // storage on WebGPU and Metal: ~3 digits in the partial sums.
     let tol = match kind {
         BackendKind::Cuda => 3e-2,
         BackendKind::Wgpu => 1e-2,
+        BackendKind::Metal => 1e-2,
         _ => 2e-3,
     };
     let res = if ops_only {
