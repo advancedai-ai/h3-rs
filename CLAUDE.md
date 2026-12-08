@@ -432,8 +432,12 @@ State and invariants only; the reasoning is in `docs/design.md`.
   torch 2.15.0+cpu / diffusers 0.43.0, `parity_longlive_h3.rs`: all 24
   evaluations and the final latents ~3e-7); `h3 check` has dense,
   streamed == resident, qk8 and pv8 chunked cases. K/V cache ~21 GiB bf16
-  at 768p (`h3 plan`). Not yet run on real weights or a GPU; the GPU-round
-  commands are in `docs/design.md`.
+  at 768p (`h3 plan`). RTX PRO 6000 Server Edition (600 W, 595.112.07;
+  `docs/runs/2026-12-08-runpod-pro6000-longlive-h3`): 204 / 204 CUDA
+  checks; bf16 denoise 28.4 s + decode 8.9 s at 66 GB peak, `--weights
+  mxfp8 --pv8 --fast-vae` 20.1 + 2.5 s (23.0 s after the prompt, 50 GB),
+  `--stream-blocks` 31.3 s at 31 GB and byte-identical to resident;
+  every recipe clean with audio, the 8-bit ones other samples (14–18 dB).
 - Draft tier: `--variant draft` is `h3-plug4` (LongLive-Plug's 4-step
   distillation), `--tier 480p | 768p` sets any variant's canvas (832×480 /
   1344×768 at 16:9). A draft is refined with `h3 regen2k --draft`, which
