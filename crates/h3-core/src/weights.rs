@@ -11,7 +11,7 @@ use crate::{
     config::{
         AudioVaeConfig, H3Config, Qwen3VlConfig, TaeH3Config, UpscalerConfig, VideoVaeConfig,
     },
-    quant::{Nvfp4, Q4, Q8, Stored, NVFP4_GROUP},
+    quant::{NVFP4_GROUP, Nvfp4, Q4, Q8, Stored},
     rng::Rng,
 };
 use std::collections::HashMap;
@@ -1550,30 +1550,18 @@ mod tests {
                 ),
                 (
                     "transformer_blocks.0.ff.net.0.proj.weight_scale_2",
-                    safetensors::tensor::TensorView::new(
-                        safetensors::Dtype::F32,
-                        vec![],
-                        &alpha,
-                    )
-                    .unwrap(),
+                    safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![], &alpha)
+                        .unwrap(),
                 ),
                 (
                     "transformer_blocks.0.ff.net.0.proj.input_scale",
-                    safetensors::tensor::TensorView::new(
-                        safetensors::Dtype::F32,
-                        vec![],
-                        &iscale,
-                    )
-                    .unwrap(),
+                    safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![], &iscale)
+                        .unwrap(),
                 ),
                 (
                     "bare.weight",
-                    safetensors::tensor::TensorView::new(
-                        safetensors::Dtype::U8,
-                        vec![2, 4],
-                        &bare,
-                    )
-                    .unwrap(),
+                    safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![2, 4], &bare)
+                        .unwrap(),
                 ),
             ],
             None,

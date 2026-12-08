@@ -365,6 +365,120 @@ pub struct Workspace<B: Backend> {
     hid2: B::Buf,
     rope_cos: B::Buf,
     rope_sin: B::Buf,
+    /// `[heads, keys, d]` keys / values of a K/V-cached pass
+    /// ([`H3Dit::forward_pass`]); `None` in a whole-sequence workspace.
+    k_all: Option<B::Buf>,
+    v_all: Option<B::Buf>,
+}
+
+/// Per-layer keys and values of finished rows (LongLive-H3's text and
+/// context chunks), one slot per group of rows. Slot `i` holds `rows[i] ≤
+/// cap[i]` rows of every layer as `[heads, rows, d]` (rotary applied).
+pub struct KvCache<B: Backend> {
+    pub cap: Vec<usize>,
+    pub rows: Vec<usize>,
+    k: Vec<Vec<B::Buf>>,
+    v: Vec<Vec<B::Buf>>,
+}
+
+impl<B: Backend> KvCache<B> {
+    /// Slots of `caps` rows for every layer of `cfg`.
+    pub fn new(be: &B, cfg: &H3Config, caps: &[usize]) -> Self {
+        let per = |cap: usize| -> Vec<B::Buf> {
+            (0..cfg.layers)
+                .map(|_| be.alloc((cfg.dim() * cap).max(1)))
+                .collect()
+        };
+        Self {
+            cap: caps.to_vec(),
+            rows: vec![0; caps.len()],
+            k: caps.iter().map(|&c| per(c)).collect(),
+            v: caps.iter().map(|&c| per(c)).collect(),
+        }
+    }
+}
+
+/// Device bytes of a [`KvCache`] of `rows` slot rows in total, `value_bytes`
+/// per stored value (2 on a bf16 device).
+pub fn kv_cache_bytes(cfg: &H3Config, rows: usize, value_bytes: usize) -> usize {
+    2 * cfg.layers * cfg.dim() * rows * value_bytes
+}
+
+/// What one K/V-cached pass attends to besides its own rows: `read` slots
+/// in order (keys = their rows, then the pass's), and the slot its own keys
+/// and values are stored in once each layer has gathered.
+struct KvPass<'a, B: Backend> {
+    cache: &'a KvCache<B>,
+    read: &'a [usize],
+    write: Option<usize>,
+}
+
+impl<B: Backend> KvPass<'_, B> {
+    fn keys(&self, s: usize) -> usize {
+        s + self.read.iter().map(|&i| self.cache.rows[i]).sum::<usize>()
+    }
+}
+
+/// The rows of one K/V-cached pass.
+pub enum PassInput<'a, B: Backend> {
+    /// The refined prompt `[rows, d]`.
+    Text { refined: &'a B::Buf, rows: usize },
+    /// `[audio_rows, audio_in]` then `[video_rows, video_patch_dim]`: packed
+    /// in that order (both audio channels first, as the release's chunks).
+    Media {
+        audio: &'a B::Buf,
+        audio_rows: usize,
+        video: &'a B::Buf,
+        video_rows: usize,
+    },
+}
+
+impl<B: Backend> PassInput<'_, B> {
+    pub fn rows(&self) -> usize {
+        match self {
+            PassInput::Text { rows, .. } => *rows,
+            PassInput::Media {
+                audio_rows,
+                video_rows,
+                ..
+            } => audio_rows + video_rows,
+        }
+    }
+}
+
+/// Copy `rows` rows of `[heads, rows, d]` into `[heads, keys, d]` at row `at`.
+#[allow(clippy::too_many_arguments)]
+fn gather_heads<B: Backend>(
+    be: &B,
+    src: &B::Buf,
+    rows: usize,
+    dst: &B::Buf,
+    at: usize,
+    keys: usize,
+    heads: usize,
+    d: usize,
+) {
+    if rows == 0 {
+        return;
+    }
+    let b = h3_core::backend::BoxRows {
+        grid: (1, 1, rows),
+        t: (0, 1),
+        y: (0, 1),
+        x: (0, rows),
+        count: (1, 1),
+        step: (0, 0),
+        heads,
+        width: d,
+        grid_off: 0,
+        grid_head: rows,
+        grid_row: 1,
+        packed_off: at,
+        packed_win: 0,
+        packed_head: keys,
+        packed_row: 1,
+    };
+    be.box_rows(src, dst, &b, false);
 }
 
 impl<B: Backend> H3Dit<B> {
@@ -938,7 +1052,226 @@ impl<B: Backend> H3Dit<B> {
             hid2: be.alloc(chunk * c.ffn_dim),
             rope_cos: be.upload_table(&rope.cos),
             rope_sin: be.upload_table(&rope.sin),
+            k_all: None,
+            v_all: None,
         })
+    }
+
+    /// Buffers for K/V-cached passes ([`H3Dit::forward_pass`]) of at most
+    /// `rows` rows attending to at most `keys` keys (cached rows included).
+    /// Dense attention only (8-bit recipes included): VSA's tiles span one
+    /// packed sequence.
+    pub fn workspace_rows(
+        &self,
+        be: &B,
+        rows: usize,
+        keys: usize,
+        ffn_chunk: usize,
+        attention: Attention,
+    ) -> Result<Workspace<B>> {
+        if let Attention::Vsa { .. } = attention {
+            return Err(Error::Config(
+                "K/V-cached passes run dense attention (with --qk8 / --pv8), not VSA".into(),
+            ));
+        }
+        let c = &self.cfg;
+        let (d, qkv) = (c.hidden, c.dim());
+        let chunk_cap = (be.max_buffer_elems() / (2 * c.ffn_dim)).max(1);
+        let chunk = ffn_chunk.min(chunk_cap).clamp(1, rows.max(1));
+        Ok(Workspace {
+            lora_t: (self.block_rank > 0).then(|| be.alloc(rows * self.block_rank)),
+            attention,
+            tokens: rows,
+            ffn_chunk: chunk,
+            video_runs: Vec::new(),
+            audio_runs: Vec::new(),
+            text_rows: 0,
+            vsa: None,
+            vsa_dense: None,
+            h: be.alloc(rows * d),
+            normed: be.alloc(rows * d),
+            qkv: be.alloc(rows * 3 * qkv),
+            g: be.alloc(1),
+            q: be.alloc(rows * qkv),
+            k: be.alloc(rows * qkv),
+            v: be.alloc(rows * qkv),
+            attn: be.alloc(rows * qkv),
+            tmp: be.alloc(rows * d),
+            hid: be.alloc(chunk * 2 * c.ffn_dim),
+            hid2: be.alloc(chunk * c.ffn_dim),
+            rope_cos: be.alloc(1),
+            rope_sin: be.alloc(1),
+            k_all: Some(be.alloc(keys * qkv)),
+            v_all: Some(be.alloc(keys * qkv)),
+        })
+    }
+
+    /// One K/V-cached pass over `input`'s rows (`rope`: their angles, `mods`:
+    /// their AdaLN entries): every layer attends to the `read` slots' cached
+    /// rows and then the pass's own, and stores its keys / values in slot
+    /// `write` (which may be one of `read`: each layer gathers first). With
+    /// `out = (video, audio)` the velocities of the media rows are written
+    /// there (`[video_rows, out]`, `[audio_rows, audio_in]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_pass(
+        &self,
+        be: &B,
+        ws: &Workspace<B>,
+        input: PassInput<'_, B>,
+        rope: Rope<'_, B::Buf>,
+        mods: &StepMods<B>,
+        cache: &mut KvCache<B>,
+        read: &[usize],
+        write: Option<usize>,
+        out: Option<(&B::Buf, &B::Buf)>,
+    ) {
+        let d = self.cfg.hidden;
+        let s = input.rows();
+        assert!(
+            s <= ws.tokens,
+            "pass of {s} rows in a {}-row workspace",
+            ws.tokens
+        );
+        if let Some(w) = write {
+            assert!(
+                s <= cache.cap[w],
+                "K/V slot {w} holds {} rows, not {s}",
+                cache.cap[w]
+            );
+        }
+        match &input {
+            PassInput::Text { refined, rows } => be.copy(refined, 0, &ws.h, 0, rows * d),
+            PassInput::Media {
+                audio,
+                audio_rows,
+                video,
+                video_rows,
+            } => {
+                if *audio_rows > 0 {
+                    be.linear(
+                        audio,
+                        0,
+                        *audio_rows,
+                        &self.audio_proj_in.w,
+                        self.audio_proj_in.b.as_ref(),
+                        Act::None,
+                        &ws.h,
+                        0,
+                    );
+                }
+                if *video_rows > 0 {
+                    be.linear(
+                        video,
+                        0,
+                        *video_rows,
+                        &self.proj_in.w,
+                        self.proj_in.b.as_ref(),
+                        Act::None,
+                        &ws.h,
+                        *audio_rows,
+                    );
+                }
+            }
+        }
+        let kv = KvPass {
+            cache: &*cache,
+            read,
+            write,
+        };
+        self.run_blocks(be, ws, s, Some(rope), mods, Some(&kv));
+        if let Some(w) = write {
+            cache.rows[w] = s;
+        }
+        let (
+            Some((video_out, audio_out)),
+            PassInput::Media {
+                audio_rows,
+                video_rows,
+                ..
+            },
+        ) = (out, &input)
+        else {
+            return;
+        };
+        self.head_norm(be, ws, s, mods);
+        if *audio_rows > 0 {
+            be.linear(
+                &ws.normed,
+                0,
+                *audio_rows,
+                &self.heads.audio.w,
+                self.heads.audio.b.as_ref(),
+                Act::None,
+                audio_out,
+                0,
+            );
+        }
+        if *video_rows > 0 {
+            be.linear(
+                &ws.normed,
+                *audio_rows,
+                *video_rows,
+                &self.heads.video.w,
+                self.heads.video.b.as_ref(),
+                Act::None,
+                video_out,
+                0,
+            );
+        }
+    }
+
+    /// Layer `l`'s attention of a K/V-cached pass: gather the read slots'
+    /// keys / values and the pass's own into `[heads, keys, d]`, attend, then
+    /// store the pass's keys / values in the write slot.
+    fn kv_attention(&self, be: &B, ws: &Workspace<B>, s: usize, l: usize, kv: &KvPass<'_, B>) {
+        let c = &self.cfg;
+        let (h, d) = (c.heads, c.head_dim);
+        let (ka, va) = (
+            ws.k_all.as_ref().expect("a K/V workspace (workspace_rows)"),
+            ws.v_all.as_ref().expect("a K/V workspace (workspace_rows)"),
+        );
+        let keys = kv.keys(s);
+        let mut at = 0;
+        for &i in kv.read {
+            let n = kv.cache.rows[i];
+            gather_heads(be, &kv.cache.k[i][l], n, ka, at, keys, h, d);
+            gather_heads(be, &kv.cache.v[i][l], n, va, at, keys, h, d);
+            at += n;
+        }
+        gather_heads(be, &ws.k, s, ka, at, keys, h, d);
+        gather_heads(be, &ws.v, s, va, at, keys, h, d);
+        match ws.attention {
+            Attention::Dense { qk8: true, pv8 } => {
+                be.attention_qk8(&ws.q, ka, va, h, h, s, keys, d, false, pv8, &ws.attn)
+            }
+            _ => be.attention(&ws.q, ka, va, h, h, s, keys, d, false, &ws.attn),
+        }
+        if let Some(w) = kv.write {
+            be.copy(&ws.k, 0, &kv.cache.k[w][l], 0, h * s * d);
+            be.copy(&ws.v, 0, &kv.cache.v[w][l], 0, h * s * d);
+        }
+    }
+
+    /// The final norm of the first `s` rows into `ws.normed`.
+    fn head_norm(&self, be: &B, ws: &Workspace<B>, s: usize, mods: &StepMods<B>) {
+        let ht = ModTable {
+            table: &mods.head,
+            idx: &mods.t_idx,
+            slots: 2,
+        };
+        be.rms_norm(
+            &ws.h,
+            s,
+            self.cfg.hidden,
+            Some(&self.norm_out_w),
+            Modulation::Table {
+                m: ht,
+                scale: 1,
+                shift: 0,
+            },
+            self.cfg.final_norm_eps,
+            &ws.normed,
+        );
     }
 
     /// One denoising forward. `video_rows` is `[Nv, video_patch_dim]` in the
@@ -992,6 +1325,49 @@ impl<B: Backend> H3Dit<B> {
             sin: &ws.rope_sin,
             rot: c.rotary_dim(),
         });
+        self.run_blocks(be, ws, s, rope, mods, None);
+        self.head_norm(be, ws, s, mods);
+        let heads = heads.unwrap_or(&self.heads);
+        for r in &ws.video_runs {
+            be.linear(
+                &ws.normed,
+                r.start,
+                r.rows,
+                &heads.video.w,
+                heads.video.b.as_ref(),
+                Act::None,
+                video_out,
+                r.offset,
+            );
+        }
+        for r in &ws.audio_runs {
+            be.linear(
+                &ws.normed,
+                r.start,
+                r.rows,
+                &heads.audio.w,
+                heads.audio.b.as_ref(),
+                Act::None,
+                audio_out,
+                r.offset,
+            );
+        }
+    }
+
+    /// The transformer blocks over the first `s` rows of `ws.h`: AdaLN from
+    /// `mods`, rotary angles from `rope`, attention over the rows themselves
+    /// or (`kv`) over cached keys and values plus the rows.
+    fn run_blocks(
+        &self,
+        be: &B,
+        ws: &Workspace<B>,
+        s: usize,
+        rope: Option<Rope<'_, B::Buf>>,
+        mods: &StepMods<B>,
+        kv: Option<&KvPass<'_, B>>,
+    ) {
+        let c = &self.cfg;
+        let d = c.hidden;
         // Streamed blocks: block l + 1's weights are uploaded on the backend's
         // side queue while block l computes (`prefetch_*`); at most two blocks
         // are resident, and a block is freed only after the compute queue has
@@ -1074,40 +1450,44 @@ impl<B: Backend> H3Dit<B> {
             let lt = ws.lora_t.as_ref();
             w.qkv.apply(be, &ws.normed, 0, s, &ws.qkv, 0, lt);
             self.split_qkv(be, w, &ws.qkv, s, rope, &ws.q, &ws.k, &ws.v);
-            match (&ws.vsa, &w.gate) {
-                (Some(vsa), gate) => {
-                    let g = gate.as_ref().map(|gl| {
-                        gl.apply(be, &ws.normed, 0, s, &ws.attn, 0, lt);
-                        be.head_split(
+            if let Some(kv) = kv {
+                self.kv_attention(be, ws, s, l, kv);
+            } else {
+                match (&ws.vsa, &w.gate) {
+                    (Some(vsa), gate) => {
+                        let g = gate.as_ref().map(|gl| {
+                            gl.apply(be, &ws.normed, 0, s, &ws.attn, 0, lt);
+                            be.head_split(
+                                &ws.attn,
+                                s,
+                                c.dim(),
+                                0,
+                                c.heads,
+                                c.head_dim,
+                                None,
+                                None,
+                                &ws.g,
+                            );
+                            &ws.g
+                        });
+                        let st = if mods.dense {
+                            ws.vsa_dense.as_ref().unwrap()
+                        } else {
+                            vsa
+                        };
+                        be.vsa_attention(&ws.q, &ws.k, &ws.v, g, st, &ws.attn);
+                    }
+                    (None, _) if matches!(ws.attention, Attention::Dense { qk8: true, .. }) => {
+                        let pv8 = matches!(ws.attention, Attention::Dense { pv8: true, .. });
+                        be.attention_qk8(
+                            &ws.q, &ws.k, &ws.v, c.heads, c.heads, s, s, c.head_dim, false, pv8,
                             &ws.attn,
-                            s,
-                            c.dim(),
-                            0,
-                            c.heads,
-                            c.head_dim,
-                            None,
-                            None,
-                            &ws.g,
-                        );
-                        &ws.g
-                    });
-                    let st = if mods.dense {
-                        ws.vsa_dense.as_ref().unwrap()
-                    } else {
-                        vsa
-                    };
-                    be.vsa_attention(&ws.q, &ws.k, &ws.v, g, st, &ws.attn);
+                        )
+                    }
+                    (None, _) => be.attention(
+                        &ws.q, &ws.k, &ws.v, c.heads, c.heads, s, s, c.head_dim, false, &ws.attn,
+                    ),
                 }
-                (None, _) if matches!(ws.attention, Attention::Dense { qk8: true, .. }) => {
-                    let pv8 = matches!(ws.attention, Attention::Dense { pv8: true, .. });
-                    be.attention_qk8(
-                        &ws.q, &ws.k, &ws.v, c.heads, c.heads, s, s, c.head_dim, false, pv8,
-                        &ws.attn,
-                    )
-                }
-                (None, _) => be.attention(
-                    &ws.q, &ws.k, &ws.v, c.heads, c.heads, s, s, c.head_dim, false, &ws.attn,
-                ),
             }
             if first {
                 stat(&format!("block {l} attn"), &ws.attn);
@@ -1158,49 +1538,6 @@ impl<B: Backend> H3Dit<B> {
                 staged.extend(prefetch(l + depth));
                 be.prefetch_release();
             }
-        }
-        let ht = ModTable {
-            table: &mods.head,
-            idx: &mods.t_idx,
-            slots: 2,
-        };
-        be.rms_norm(
-            &ws.h,
-            s,
-            d,
-            Some(&self.norm_out_w),
-            Modulation::Table {
-                m: ht,
-                scale: 1,
-                shift: 0,
-            },
-            c.final_norm_eps,
-            &ws.normed,
-        );
-        let heads = heads.unwrap_or(&self.heads);
-        for r in &ws.video_runs {
-            be.linear(
-                &ws.normed,
-                r.start,
-                r.rows,
-                &heads.video.w,
-                heads.video.b.as_ref(),
-                Act::None,
-                video_out,
-                r.offset,
-            );
-        }
-        for r in &ws.audio_runs {
-            be.linear(
-                &ws.normed,
-                r.start,
-                r.rows,
-                &heads.audio.w,
-                heads.audio.b.as_ref(),
-                Act::None,
-                audio_out,
-                r.offset,
-            );
         }
     }
 

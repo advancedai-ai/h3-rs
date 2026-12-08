@@ -1314,7 +1314,12 @@ mod tests {
         // path must give the same dequantized matrix when the scales are
         // laid out swizzled for a 128-row pad.
         let mut sw = vec![0u8; 128 * 4];
-        for (r, g, v) in [(0usize, 0usize, 0x38u8), (0, 1, 0x40), (1, 0, 0x30), (1, 1, 0x30)] {
+        for (r, g, v) in [
+            (0usize, 0usize, 0x38u8),
+            (0, 1, 0x40),
+            (1, 0, 0x30),
+            (1, 1, 0x30),
+        ] {
             let (i0, rem) = (r / 128, r % 128);
             let (i3, i2) = (rem / 32, rem % 32);
             let (i1, i4) = (g / 4, g % 4);
