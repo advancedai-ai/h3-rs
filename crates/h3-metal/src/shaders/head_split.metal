@@ -33,7 +33,7 @@ kernel void fw_head_split(
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint half = p[8] / 2u;
+    uint rot_half = p[8] / 2u;
     for (uint j = t.x; j < width; j += 256u) {
         uint hh = j / p[4];
         uint c = j % p[4];
@@ -43,19 +43,19 @@ kernel void fw_head_split(
             if (p[6] != 0u) { x = x * nw[c]; }
         }
         if (p[7] != 0u && c < p[8]) {
-            // rotate-half: channel c pairs with c + half (or c - half).
+            // rotate-half: channel c pairs with c + rot_half (or c - rot_half).
             uint partner_c;
             uint ang;
-            if (c < half) { partner_c = c + half; ang = c; }
-            else { partner_c = c - half; ang = c - half; }
+            if (c < rot_half) { partner_c = c + rot_half; ang = c; }
+            else { partner_c = c - rot_half; ang = c - rot_half; }
             float y = src[base + hh * p[4] + partner_c];
             if (p[5] != 0u) {
                 y = y * inv[hh];
                 if (p[6] != 0u) { y = y * nw[partner_c]; }
             }
-            float co = cs[g * half + ang];
-            float si = sn[g * half + ang];
-            if (c < half) { x = x * co - y * si; } else { x = x * co + y * si; }
+            float co = cs[g * rot_half + ang];
+            float si = sn[g * rot_half + ang];
+            if (c < rot_half) { x = x * co - y * si; } else { x = x * co + y * si; }
         }
         out[(hh * p[11] + g) * p[4] + c] = x;
     }

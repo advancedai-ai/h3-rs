@@ -12,6 +12,15 @@
 //! Regression: `h3 check --backend metal` failed on NoMac (Dec 2026)
 //! at `fw_box_rows` for exactly this reason; 16 further kernels shared
 //! the pattern.
+//!
+//! The same file also guards a second on-device failure class: MSL type
+//! names used as identifiers. `fw_head_split` declared `uint half`,
+//! but `half` is a reserved MSL type name, so the shader failed to
+//! compile with "cannot combine with previous 'type-name' declaration
+//! specifier" — masked in the first NoMac run because compilation
+//! panicked at `fw_box_rows` first. `cargo check --target
+//! aarch64-apple-darwin` cannot catch either class — MSL only compiles
+//! on a Mac — so both guards parse the `.metal` sources on Linux.
 
 use std::path::{Path, PathBuf};
 
@@ -158,6 +167,177 @@ fn shaders_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src")
         .join("shaders")
+}
+
+/// MSL scalar / vector type names. A token from this set is legal only
+/// as a *type* (a declaration, a cast, a template argument, a pointer
+/// parameter); used as a variable, parameter or function name it makes
+/// the Metal compiler reject the shader.
+const RESERVED_IDENTIFIERS: [&str; 40] = [
+    "half", "float", "int", "uint", "bool", "char", "uchar", "short", "ushort", "long", "ulong",
+    "void", "double", "half2", "half3", "half4", "float2", "float3", "float4", "int2", "int3",
+    "int4", "uint2", "uint3", "uint4", "bool2", "bool3", "bool4", "char2", "char3", "char4",
+    "short2", "short3", "short4", "long2", "long3", "long4", "uchar2", "uchar3", "uchar4",
+];
+
+/// Address-space / storage qualifiers that precede a pointer type.
+const QUALIFIERS: [&str; 4] = ["device", "constant", "threadgroup", "thread"];
+
+/// Identifier tokens of `src` (comment-stripped) with byte offsets.
+fn tokens(src: &str) -> Vec<(String, usize)> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push((src[start..i].to_string(), start));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Is the reserved word at `idx` used as a type (legal) rather than as
+/// an identifier? Decided from the characters around the token, not
+/// from the next identifier: in `uint half = p[8] / 2u` the next
+/// identifier after `half` is `p`, but the `=` right after `half` is
+/// what proves it is a variable name.
+/// A reserved word is a type use when the next non-space character
+/// starts an identifier (a declaration like `uint x`), is `(` (a cast
+/// like `float(x)`), `<` / `>` (a template argument like
+/// `as_type<float>`), `[` (an array type), or `*` after an
+/// address-space qualifier (a pointer parameter like `device float *w`);
+/// or when it follows `.` (a member access). Anything else — an
+/// operator, `;`, `,`, `)`, `]`, `=` — means the word stands where an
+/// identifier stands.
+fn is_type_use(src: &str, toks: &[(String, usize)], idx: usize) -> bool {
+    let (tok, off) = &toks[idx];
+    let before = src[..*off].trim_end();
+    if before.ends_with('.') {
+        return true;
+    }
+    let after = src[off + tok.len()..].trim_start();
+    let next_ch = after.chars().next();
+    let prev_tok = idx
+        .checked_sub(1)
+        .and_then(|i| toks.get(i))
+        .map(|t| t.0.as_str());
+    // C-style cast: `(uint)rint(...)`, `(float)v.x` — the word is
+    // bracketed by `(` ... `)`.
+    if before.ends_with('(') && next_ch == Some(')') {
+        return true;
+    }
+    match next_ch {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => true,
+        Some('(') | Some('<') | Some('>') | Some('[') => true,
+        Some('*') => prev_tok.is_some_and(|p| QUALIFIERS.contains(&p)),
+        _ => false,
+    }
+}
+
+/// Check one MSL source for reserved type names used as identifiers.
+/// One error string per offending use, with file and line number.
+fn check_reserved_identifiers(src: &str, file: &str) -> Vec<String> {
+    let src = strip_comments(src);
+    let toks = tokens(&src);
+    let mut errors = Vec::new();
+    for (idx, (tok, off)) in toks.iter().enumerate() {
+        if !RESERVED_IDENTIFIERS.contains(&tok.as_str()) {
+            continue;
+        }
+        if is_type_use(&src, &toks, idx) {
+            continue;
+        }
+        let line = src[..*off].matches('\n').count() + 1;
+        errors.push(format!(
+            "{file}:{line}: reserved MSL type name `{tok}` used as an identifier"
+        ));
+    }
+    errors
+}
+
+/// Check every `.metal` file in `dir` for reserved identifiers.
+fn check_dir_reserved(dir: &Path) -> Vec<String> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("cannot read shaders dir {}: {e}", dir.display()))
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "metal"))
+        .collect();
+    files.sort();
+    let mut errors = Vec::new();
+    for file in files {
+        let src = std::fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", file.display()));
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        errors.extend(check_reserved_identifiers(&src, &name));
+    }
+    errors
+}
+
+#[test]
+fn metal_reserved_type_names_not_used_as_identifiers() {
+    let errors = check_dir_reserved(&shaders_dir());
+    assert!(
+        errors.is_empty(),
+        "reserved MSL type names used as identifiers:\n{}",
+        errors.join("\n")
+    );
+}
+
+#[test]
+fn guard_flags_reserved_identifier() {
+    // The pre-fix fw_head_split declaration, verbatim from the Dec 2026
+    // NoMac failure (program_source:167: `uint half = p[8] / 2u;`).
+    let src = r#"
+kernel void fw_head_split(
+    constant uint *p [[buffer(0)]],
+    device float *src [[buffer(1)]],
+    uint3 t [[thread_position_in_threadgroup]])
+{
+    uint half = p[8] / 2u;
+    float x = src[t.x];
+    if (x < half) { x = x + half; }
+}
+"#;
+    let errors = check_reserved_identifiers(src, "head_split.metal");
+    assert!(
+        errors.iter().any(|e| e.contains("`half`")),
+        "guard should flag `half`: {errors:?}"
+    );
+}
+
+#[test]
+fn guard_allows_legal_type_uses() {
+    // Casts, template arguments, vector types, pointer parameters and
+    // ordinary declarations must not trip the guard.
+    let src = r#"
+inline float e4m3_decode(uint b) {
+    float sign = 1.0f;
+    uint u = as_type<uint>(b);
+    int e = int((b >> 3u) & 0xFu);
+    half2 v = half2(1.0h, 2.0h);
+    return sign * (1.0f + float(e - 7));
+}
+kernel void fw_ok(
+    device float *w [[buffer(0)]],
+    device uint *q [[buffer(1)]],
+    uint3 t [[thread_position_in_threadgroup]])
+{
+    float x = e4m3_decode(q[t.x]);
+    w[t.x] = x;
+}
+"#;
+    let errors = check_reserved_identifiers(src, "synthetic.metal");
+    assert!(errors.is_empty(), "guard must allow legal uses: {errors:?}");
 }
 
 #[test]
