@@ -16,8 +16,8 @@ kernel void fw_conv3d(
     device float *out [[buffer(5)]],
     device float *wscale [[buffer(6)]],
     device float2 *wsz [[buffer(7)]],
-    uint2 lid [[thread_position_in_threadgroup]],
-    uint2 wid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]],
+    uint3 wid [[threadgroup_position_in_grid]],
     uint3 grid [[threadgroups_per_grid]])
 {
     threadgroup float xs[1024];

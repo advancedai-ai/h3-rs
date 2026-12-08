@@ -19,23 +19,23 @@ kernel void fw_vsa_pool(
     device uint *bsz [[buffer(5)]],
     device float *pooled [[buffer(6)]], // [3][heads][nb][d]
     uint2 wid [[threadgroup_position_in_grid]],
-    uint c [[thread_position_in_threadgroup]])
+    uint2 c [[thread_position_in_threadgroup]])
 {
     uint t = wid.x;
     uint h = wid.y;
-    if (c >= p[2]) { return; }
+    if (c.x >= p[2]) { return; }
     uint n = bsz[t];
     float sq = 0.0f;
     float sk = 0.0f;
     float sv = 0.0f;
     for (uint i = 0u; i < n; i++) {
-        uint idx = (h * p[1] + slot[t * p[4] + i]) * p[2] + c;
+        uint idx = (h * p[1] + slot[t * p[4] + i]) * p[2] + c.x;
         sq = sq + q[idx];
         sk = sk + k[idx];
         sv = sv + v[idx];
     }
     float inv = 1.0f / float(max(n, 1u));
-    uint o = (h * p[3] + t) * p[2] + c;
+    uint o = (h * p[3] + t) * p[2] + c.x;
     uint plane = p[0] * p[3] * p[2];
     pooled[o] = sq * inv;
     pooled[plane + o] = sk * inv;
@@ -56,7 +56,7 @@ kernel void fw_vsa_coarse(
     device float *coarse [[buffer(2)]],
     device uint *sel [[buffer(3)]],
     device uint *regions [[buffer(4)]], // [nregions][4]: start, end, topk, _
-    uint tid [[thread_position_in_threadgroup]],
+    uint2 tid [[thread_position_in_threadgroup]],
     uint2 wid [[threadgroup_position_in_grid]])
 {
     threadgroup float sc[4096];
@@ -67,10 +67,10 @@ kernel void fw_vsa_coarse(
     uint h = wid.y;
     uint plane = p[0] * p[2] * p[1];
     uint qb = (h * p[2] + qt) * p[1];
-    if (tid < 128u) { atomic_store_explicit(&keep[tid], 0u, memory_order_relaxed); }
+    if (tid.x < 128u) { atomic_store_explicit(&keep[tid.x], 0u, memory_order_relaxed); }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float mx = -3.0e38f;
-    for (uint kt = tid; kt < p[2]; kt += 256u) {
+    for (uint kt = tid.x; kt < p[2]; kt += 256u) {
         uint kb = plane + (h * p[2] + kt) * p[1];
         float dot = 0.0f;
         for (uint c = 0u; c < p[1]; c++) { dot = fma(pooled[qb + c], pooled[kb + c], dot); }
@@ -78,29 +78,29 @@ kernel void fw_vsa_coarse(
         sc[kt] = s;
         mx = fmax(mx, s);
     }
-    red[tid] = mx;
+    red[tid.x] = mx;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint st = 128u; st > 0u; st >>= 1u) {
-        if (tid < st) { red[tid] = fmax(red[tid], red[tid + st]); }
+        if (tid.x < st) { red[tid.x] = fmax(red[tid.x], red[tid.x + st]); }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float m = red[0];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float z = 0.0f;
-    for (uint kt = tid; kt < p[2]; kt += 256u) { z = z + exp(sc[kt] - m); }
-    red[tid] = z;
+    for (uint kt = tid.x; kt < p[2]; kt += 256u) { z = z + exp(sc[kt] - m); }
+    red[tid.x] = z;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint st = 128u; st > 0u; st >>= 1u) {
-        if (tid < st) { red[tid] = red[tid] + red[tid + st]; }
+        if (tid.x < st) { red[tid.x] = red[tid.x] + red[tid.x + st]; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float zt = red[0];
-    if (tid < p[1]) {
+    if (tid.x < p[1]) {
         float o = 0.0f;
         for (uint kt = 0u; kt < p[2]; kt++) {
-            o = fma(exp(sc[kt] - m), pooled[2u * plane + (h * p[2] + kt) * p[1] + tid], o);
+            o = fma(exp(sc[kt] - m), pooled[2u * plane + (h * p[2] + kt) * p[1] + tid.x], o);
         }
-        coarse[qb + tid] = o / zt;
+        coarse[qb + tid.x] = o / zt;
     }
     // Float -> u32 with the same order.
     auto okey = [](float x) {
@@ -109,11 +109,11 @@ kernel void fw_vsa_coarse(
     };
     // Selection.
     if (qt < p[3]) {
-        for (uint kt = tid; kt < p[2]; kt += 256u) {
+        for (uint kt = tid.x; kt < p[2]; kt += 256u) {
             atomic_fetch_or_explicit(&keep[kt >> 5u], 1u << (kt & 31u), memory_order_relaxed);
         }
     } else {
-        for (uint kt = tid; kt < p[3]; kt += 256u) {
+        for (uint kt = tid.x; kt < p[3]; kt += 256u) {
             atomic_fetch_or_explicit(&keep[kt >> 5u], 1u << (kt & 31u), memory_order_relaxed);
         }
         for (uint r = 0u; r < p[4]; r++) {
@@ -121,7 +121,7 @@ kernel void fw_vsa_coarse(
             uint end = regions[r * 4u + 1u];
             uint topk = regions[r * 4u + 2u];
             if (topk >= end - start) {
-                for (uint kt = start + tid; kt < end; kt += 256u) {
+                for (uint kt = start + tid.x; kt < end; kt += 256u) {
                     atomic_fetch_or_explicit(&keep[kt >> 5u], 1u << (kt & 31u), memory_order_relaxed);
                 }
                 continue;
@@ -130,22 +130,22 @@ kernel void fw_vsa_coarse(
             uint t = 0u;
             for (int bit = 31; bit >= 0; bit--) {
                 uint cand = t | (1u << uint(bit));
-                if (tid == 0u) { atomic_store_explicit(&cnt, 0u, memory_order_relaxed); }
+                if (tid.x == 0u) { atomic_store_explicit(&cnt, 0u, memory_order_relaxed); }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 uint local = 0u;
-                for (uint kt = start + tid; kt < end; kt += 256u) { if (okey(sc[kt]) >= cand) { local++; } }
+                for (uint kt = start + tid.x; kt < end; kt += 256u) { if (okey(sc[kt]) >= cand) { local++; } }
                 atomic_fetch_add_explicit(&cnt, local, memory_order_relaxed);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (atomic_load_explicit(&cnt, memory_order_relaxed) >= topk) { t = cand; }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            for (uint kt = start + tid; kt < end; kt += 256u) {
+            for (uint kt = start + tid.x; kt < end; kt += 256u) {
                 if (okey(sc[kt]) > t) {
                     atomic_fetch_or_explicit(&keep[kt >> 5u], 1u << (kt & 31u), memory_order_relaxed);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) {
+            if (tid.x == 0u) {
                 uint n = 0u;
                 for (uint kt = start; kt < end; kt++) { if (okey(sc[kt]) > t) { n++; } }
                 for (uint kt = start; kt < end && n < topk; kt++) {
@@ -159,7 +159,7 @@ kernel void fw_vsa_coarse(
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
+    if (tid.x == 0u) {
         uint base = (h * p[2] + qt) * (p[2] + 1u);
         uint n = 0u;
         for (uint kt = 0u; kt < p[2]; kt++) {
@@ -189,18 +189,18 @@ kernel void fw_vsa_qk8(
     device float *q8 [[buffer(6)]],
     device float *k8 [[buffer(7)]],
     uint2 wid [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]])
+    uint2 tid [[thread_position_in_threadgroup]])
 {
     threadgroup float redq[256];
     threadgroup float redk[256];
     if (p[5] == 0u) {
         uint h = wid.x;
-        if (tid >= p[2]) { return; }
+        if (tid.x >= p[2]) { return; }
         float acc = 0.0f;
         for (uint tok = 0u; tok < p[1]; tok++) {
-            acc = acc + k[(h * p[1] + tok) * p[2] + tid];
+            acc = acc + k[(h * p[1] + tok) * p[2] + tid.x];
         }
-        kmean[h * p[2] + tid] = acc / float(p[1]);
+        kmean[h * p[2] + tid.x] = acc / float(p[1]);
         return;
     }
     uint t = wid.x;
@@ -209,26 +209,26 @@ kernel void fw_vsa_qk8(
     uint total = n * p[2];
     float qm = 0.0f;
     float km = 0.0f;
-    for (uint i = tid; i < total; i += 256u) {
+    for (uint i = tid.x; i < total; i += 256u) {
         uint tok = slot[t * p[4] + i / p[2]];
         uint c = i % p[2];
         uint idx = (h * p[1] + tok) * p[2] + c;
         qm = fmax(qm, fabs(q[idx]));
         km = fmax(km, fabs(k[idx] - kmean[h * p[2] + c]));
     }
-    redq[tid] = qm;
-    redk[tid] = km;
+    redq[tid.x] = qm;
+    redk[tid.x] = km;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (tid < s) {
-            redq[tid] = fmax(redq[tid], redq[tid + s]);
-            redk[tid] = fmax(redk[tid], redk[tid + s]);
+        if (tid.x < s) {
+            redq[tid.x] = fmax(redq[tid.x], redq[tid.x + s]);
+            redk[tid.x] = fmax(redk[tid.x], redk[tid.x + s]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float qs = redq[0] / 127.0f;
     float ks = redk[0] / 127.0f;
-    for (uint i = tid; i < total; i += 256u) {
+    for (uint i = tid.x; i < total; i += 256u) {
         uint tok = slot[t * p[4] + i / p[2]];
         uint c = i % p[2];
         uint idx = (h * p[1] + tok) * p[2] + c;

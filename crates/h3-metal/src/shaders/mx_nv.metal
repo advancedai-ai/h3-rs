@@ -13,9 +13,9 @@ kernel void fw_mx_act(
     device float *out [[buffer(2)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint3 grid [[threadgroups_per_grid]],
-    uint tid [[thread_position_in_threadgroup]])
+    uint3 tid [[thread_position_in_threadgroup]])
 {
-    uint blk = (tg.y * grid.x + tg.x) * 256u + tid;
+    uint blk = (tg.y * grid.x + tg.x) * 256u + tid.x;
     if (blk >= p[0]) { return; }
     uint base = blk * 32u;
     float amax = 0.0f;
@@ -50,29 +50,29 @@ kernel void fw_nv_amax(
     device float *part [[buffer(2)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint3 grid [[threadgroups_per_grid]],
-    uint tid [[thread_position_in_threadgroup]])
+    uint3 tid [[thread_position_in_threadgroup]])
 {
     threadgroup float red[256];
     uint g = tg.y * grid.x + tg.x;
     uint start = g * p[2];
     uint end = min(start + p[2], p[0]);
     float m = 0.0f;
-    for (uint i = start + tid; i < end; i += 256u) {
+    for (uint i = start + tid.x; i < end; i += 256u) {
         float v = x[p[1] + i];
         if (p[3] != 0u) { v = bf16_round(v); }
         v = fabs(v);
         if (v > m || v != v) { m = v; }
     }
-    red[tid] = m;
+    red[tid.x] = m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (tid < s) {
-            float o = red[tid + s];
-            if (o > red[tid] || o != o) { red[tid] = o; }
+        if (tid.x < s) {
+            float o = red[tid.x + s];
+            if (o > red[tid.x] || o != o) { red[tid.x] = o; }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (tid == 0u) { part[p[4] + g] = red[0]; }
+    if (tid.x == 0u) { part[p[4] + g] = red[0]; }
 }
 
 // fw_nv_act: the activation side of NVFP4 W4A4 (h3_core::quant::Nvfp4::
@@ -89,9 +89,9 @@ kernel void fw_nv_act(
     device float *out [[buffer(3)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint3 grid [[threadgroups_per_grid]],
-    uint tid [[thread_position_in_threadgroup]])
+    uint3 tid [[thread_position_in_threadgroup]])
 {
-    uint blk = (tg.y * grid.x + tg.x) * 256u + tid;
+    uint blk = (tg.y * grid.x + tg.x) * 256u + tid.x;
     if (blk >= p[0]) { return; }
     uint base = blk * 16u;
     float t_max = amax[0];

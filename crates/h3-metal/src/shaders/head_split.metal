@@ -13,7 +13,7 @@ kernel void fw_head_split(
     device float *out [[buffer(5)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint3 grid [[threadgroups_per_grid]],
-    uint t [[thread_position_in_threadgroup]])
+    uint3 t [[thread_position_in_threadgroup]])
 {
     uint r = tg.y * grid.x + tg.x;
     if (r >= p[0]) { return; }
@@ -23,7 +23,7 @@ kernel void fw_head_split(
     uint g = r + p[10];
     if (p[5] != 0u) {
         // One thread per head sums its channels (heads <= 256).
-        for (uint hh = t; hh < p[3]; hh += 256u) {
+        for (uint hh = t.x; hh < p[3]; hh += 256u) {
             float s = 0.0f;
             for (uint c = 0u; c < p[4]; c++) {
                 float v = src[base + hh * p[4] + c];
@@ -34,7 +34,7 @@ kernel void fw_head_split(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint half = p[8] / 2u;
-    for (uint j = t; j < width; j += 256u) {
+    for (uint j = t.x; j < width; j += 256u) {
         uint hh = j / p[4];
         uint c = j % p[4];
         float x = src[base + j];

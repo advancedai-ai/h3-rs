@@ -18,32 +18,32 @@ kernel void fw_attn_qk8(
     device float *q8 [[buffer(4)]],
     device float *k8 [[buffer(5)]],
     uint2 wid [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]])
+    uint2 tid [[thread_position_in_threadgroup]])
 {
     threadgroup float red[256];
     if (p[5] == 0u) {
         uint h = wid.x;
-        if (tid >= p[4]) { return; }
+        if (tid.x >= p[4]) { return; }
         float acc = 0.0f;
         for (uint tok = 0u; tok < p[3]; tok++) {
-            acc = acc + k[(h * p[3] + tok) * p[4] + tid];
+            acc = acc + k[(h * p[3] + tok) * p[4] + tid.x];
         }
-        kmean[h * p[4] + tid] = acc / float(max(p[3], 1u));
+        kmean[h * p[4] + tid.x] = acc / float(max(p[3], 1u));
         return;
     }
     if (p[5] == 3u) {
         uint h = wid.x;
         float mx = 0.0f;
-        for (uint i = tid; i < p[3] * p[4]; i += 256u) {
+        for (uint i = tid.x; i < p[3] * p[4]; i += 256u) {
             mx = fmax(mx, fabs(k[h * p[3] * p[4] + i] - kmean[h * p[4] + i % p[4]]));
         }
-        red[tid] = mx;
+        red[tid.x] = mx;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint s = 128u; s > 0u; s >>= 1u) {
-            if (tid < s) { red[tid] = fmax(red[tid], red[tid + s]); }
+            if (tid.x < s) { red[tid.x] = fmax(red[tid.x], red[tid.x + s]); }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (tid == 0u) { k8[h] = red[0] / 448.0f; }
+        if (tid.x == 0u) { k8[h] = red[0] / 448.0f; }
         return;
     }
     if (p[5] == 4u) {
@@ -55,7 +55,7 @@ kernel void fw_attn_qk8(
         float sc = k8[h];
         float inv = 0.0f;
         if (sc > 0.0f) { inv = 1.0f / sc; }
-        for (uint i = tid; i < rows * p[4]; i += 256u) {
+        for (uint i = tid.x; i < rows * p[4]; i += 256u) {
             uint c = i % p[4];
             q8[base + i] = e4m3_decode(e4m3_sat((k[base + i] - kmean[h * p[4] + c]) * inv));
         }
@@ -69,20 +69,20 @@ kernel void fw_attn_qk8(
     uint base = (h * rows_total + row0) * p[4];
     uint total = rows * p[4];
     float mx = 0.0f;
-    for (uint i = tid; i < total; i += 256u) {
+    for (uint i = tid.x; i < total; i += 256u) {
         uint c = i % p[4];
         float v = 0.0f;
         if (p[5] == 1u) { v = q[base + i]; } else { v = k[base + i] - kmean[h * p[4] + c]; }
         mx = fmax(mx, fabs(v));
     }
-    red[tid] = mx;
+    red[tid.x] = mx;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (tid < s) { red[tid] = fmax(red[tid], red[tid + s]); }
+        if (tid.x < s) { red[tid.x] = fmax(red[tid.x], red[tid.x + s]); }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float sc = red[0] / 127.0f;
-    for (uint i = tid; i < total; i += 256u) {
+    for (uint i = tid.x; i < total; i += 256u) {
         uint c = i % p[4];
         float v = 0.0f;
         if (p[5] == 1u) { v = q[base + i]; } else { v = k[base + i] - kmean[h * p[4] + c]; }

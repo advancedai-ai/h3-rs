@@ -32,9 +32,9 @@ kernel void fw_elementwise(
     device uint *ui [[buffer(5)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint3 grid [[threadgroups_per_grid]],
-    uint tid [[thread_position_in_threadgroup]])
+    uint3 tid [[thread_position_in_threadgroup]])
 {
-    uint i = (tg.y * grid.x + tg.x) * 256u + tid;
+    uint i = (tg.y * grid.x + tg.x) * 256u + tid.x;
     if (i >= p[0]) { return; }
     uint op = p[1];
     float f0 = ubits(p[24]);

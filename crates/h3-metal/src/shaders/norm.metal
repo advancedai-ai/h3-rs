@@ -18,7 +18,7 @@ kernel void fw_norm(
     device float *out [[buffer(8)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint3 grid [[threadgroups_per_grid]],
-    uint t [[thread_position_in_threadgroup]])
+    uint3 t [[thread_position_in_threadgroup]])
 {
     uint row = tg.y * grid.x + tg.x;
     if (row >= p[0]) { return; }
@@ -29,7 +29,7 @@ kernel void fw_norm(
     if (p[3] == 2u) { gbase = (gidx[row] * p[4] + p[5]) * dim; }
     float s = 0.0f;
     float q = 0.0f;
-    for (uint j = t; j < dim; j += 256u) {
+    for (uint j = t.x; j < dim; j += 256u) {
         float v = h[base + j];
         if (p[2] == 1u) {
             float g = 1.0f;
@@ -41,10 +41,10 @@ kernel void fw_norm(
         s = s + v;
         q = q + v * v;
     }
-    red[t] = s;
+    red[t.x] = s;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint st = 128u; st > 0u; st >>= 1u) {
-        if (t < st) { red[t] = red[t] + red[t + st]; }
+        if (t.x < st) { red[t.x] = red[t.x] + red[t.x + st]; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float mean = red[0] / float(dim);
@@ -53,24 +53,24 @@ kernel void fw_norm(
     float sub = 0.0f;
     if (p[2] == 2u) {
         float vv = 0.0f;
-        for (uint j = t; j < dim; j += 256u) {
+        for (uint j = t.x; j < dim; j += 256u) {
             float dv = h[base + j] - mean;
             vv = vv + dv * dv;
         }
-        red[t] = vv;
+        red[t.x] = vv;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint st = 128u; st > 0u; st >>= 1u) {
-            if (t < st) { red[t] = red[t] + red[t + st]; }
+            if (t.x < st) { red[t.x] = red[t.x] + red[t.x + st]; }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         inv = rsqrt(red[0] / float(dim) + ubits(p[12]));
         threadgroup_barrier(mem_flags::mem_threadgroup);
         sub = mean;
     } else {
-        red[t] = q;
+        red[t.x] = q;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint st = 128u; st > 0u; st >>= 1u) {
-            if (t < st) { red[t] = red[t] + red[t + st]; }
+            if (t.x < st) { red[t.x] = red[t.x] + red[t.x + st]; }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         inv = rsqrt(red[0] / float(dim) + ubits(p[12]));
@@ -83,7 +83,7 @@ kernel void fw_norm(
         sbase = (e + p[9]) * dim;
         hbase = (e + p[10]) * dim;
     }
-    for (uint j = t; j < dim; j += 256u) {
+    for (uint j = t.x; j < dim; j += 256u) {
         float o = (h[base + j] - sub) * inv;
         if (p[6] != 0u) { o = o * nw[j]; }
         if (p[2] == 2u && p[11] != 0u) { o = o + a[j]; }
