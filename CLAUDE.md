@@ -288,7 +288,14 @@ State and invariants only; the reasoning is in `docs/design.md`.
   (`docs/runs/2026-11-24-runpod-parity`; caches cannot be dropped in a pod);
   staging is what pays. EU-RO-1 stock is intermittent
   for every card: hunt with a retry loop, never two pods on the volume at
-  once.
+  once. Without the volume (`pod.py GPU - - …`: no volume and no
+  `dataCenterId`, any data centre with stock) the boot fetches the
+  `H3_R2="TREE[@REV][:SUB,…] …"` trees from `fv-weights/weights/<TREE>/`
+  (the newest revision folder unless pinned; folders wrapping one more
+  folder are nested trees) onto `/w/<TREE>` with weights-rs's `weights
+  plan -j 32` before READY, curl per file if that fails
+  (`scripts/runpod/README.md`); a mounted `/workspace/weights` means the
+  volume path, unchanged.
 - WebGPU binds any activation over `max_storage_buffer_binding_size` (2 GiB
   on NVIDIA; the fused QKV is 3.3 GB at 38k tokens) as aligned row
   sub-ranges in `linear` / `head_split`; the FFN chunk is capped by
