@@ -17,6 +17,7 @@ use h3_core::{
 use h3_model::{
     Attention,
     audio_vae::AudioVae,
+    chunked::ChunkPlan,
     dit::{AdalnTables, H3Dit, LoadOptions},
     pipeline::{Event, Pipeline, Prompt, Request, SamplerPlan},
     regen::{Regen, RegenRequest, SharpCurve},
@@ -67,7 +68,7 @@ enum AttnKind {
 
 #[derive(clap::Args, Clone)]
 struct ModelArgs {
-    /// Which release: h3 | h3-plug4 | fasth3-v1 | fasth3-v2 | fasth3-trim | fasth3-omni | pika-flex | regen-2k.
+    /// Which release: h3 | h3-plug4 | fasth3-v1 | fasth3-v2 | fasth3-trim | fasth3-omni | pika-flex | regen-2k | longlive-h3.
     #[arg(long, default_value = "fasth3-v2")]
     variant: String,
     /// t2va | fl2va | ref2va (default: the variant's first task).
@@ -632,6 +633,14 @@ impl ModelArgs {
             match variant.sampler {
                 Sampler::Uniform(_) if n >= 1 => variant.sampler = Sampler::Uniform(n + 1),
                 Sampler::Uniform(_) => bail!("--steps must be at least 1"),
+                // LongLive-H3: evaluations per chunk (the release runs 3; 4 is
+                // its equivalence-check setting).
+                Sampler::Chunked { .. } if n == 3 || n == 4 => {
+                    variant.sampler = Sampler::Chunked { nfe: n }
+                }
+                Sampler::Chunked { .. } => {
+                    bail!("--steps sets LongLive-H3's evaluations per chunk: 3 or 4")
+                }
                 _ => bail!(
                     "--steps applies to the base model's uniform Euler ladder; {} has its own",
                     variant.name
@@ -768,12 +777,29 @@ fn open_transformer(r: &Resolved) -> Result<(Box<dyn WeightSource>, bool)> {
             &miss[..miss.len().min(3)]
         );
     }
+    // LongLive-H3 ships a whole diffusers DiT with its LoRA merged: the tree
+    // must hold the manifest and nothing else (a stray module would be weights
+    // this runtime silently ignores).
+    if matches!(r.variant.sampler, Sampler::Chunked { .. }) {
+        let dir = SafetensorsDir::open(&r.transformer)?;
+        let extra =
+            h3_core::weights::unexpected(dir.names(), &h3_manifest(&r.variant.config, with_gate));
+        if !extra.is_empty() {
+            bail!(
+                "{} tensors in {} are not in the H3 DiT manifest, e.g. {:?}",
+                extra.len(),
+                r.transformer.display(),
+                &extra[..extra.len().min(3)]
+            );
+        }
+    }
     Ok((src_box, with_gate))
 }
 
 fn sampler_plan(v: &Variant) -> Result<SamplerPlan> {
     Ok(match &v.sampler {
         Sampler::Pdd { indices, .. } => SamplerPlan::Pdd(PddPlan::new(indices, v.shifts)?),
+        Sampler::Chunked { nfe } => SamplerPlan::Chunked(ChunkPlan::new(*nfe, v.shifts)?),
         _ => {
             let (video, audio) = v.schedules()?;
             SamplerPlan::Schedules { video, audio }
@@ -814,7 +840,10 @@ fn main() -> Result<()> {
                 dev.max_binding_bytes = m << 20;
             }
             let steps = variant.forwards();
-            let unique = 2 * steps + 2;
+            let unique = match variant.sampler {
+                Sampler::Chunked { nfe } => ChunkPlan::new(nfe, variant.shifts)?.clocks().len(),
+                _ => 2 * steps + 2,
+            };
             let p = plan(
                 &variant.config,
                 &VideoVaeConfig::h3(),
@@ -829,6 +858,29 @@ fn main() -> Result<()> {
                 variant.name, g.width, g.height, g.frames, steps
             );
             print!("{p}");
+            if let Sampler::Chunked { .. } = variant.sampler {
+                // The table above sizes a whole-sequence forward; a chunked run's
+                // passes are one chunk wide but keep this K/V cache resident.
+                let (_, ph, pw) = variant.config.patch;
+                let geo = h3_core::chunked::ChunkGeometry::new(
+                    lt,
+                    g.audio_latents(),
+                    (lh / ph) * (lw / pw),
+                )?;
+                let kv = h3_model::chunked::cache_bytes(
+                    &variant.config,
+                    &geo,
+                    text_tokens,
+                    act as usize,
+                );
+                println!(
+                    "chunked sampler: K/V cache {:.1} GiB more (text, chunk 0 and two ring slots, {} layers); passes of at most {} rows over {} keys",
+                    kv as f64 / (1u64 << 30) as f64,
+                    variant.config.layers,
+                    geo.max_rows(),
+                    geo.max_keys(text_tokens)
+                );
+            }
         }
         Cmd::Check {
             backend,
@@ -978,6 +1030,12 @@ fn main() -> Result<()> {
                 for i in 0..v.steps() {
                     ts.push(v.timestep(i));
                     ts.push(a.timestep(i));
+                }
+            }
+            if let Sampler::Chunked { nfe } = r.variant.sampler {
+                // Every nfe the CLI accepts (`--steps 3 | 4`), context clock included.
+                for n in [nfe, 3, 4] {
+                    ts.extend(ChunkPlan::new(n, r.variant.shifts)?.clocks());
                 }
             }
             ts.extend(timesteps);

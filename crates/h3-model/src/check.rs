@@ -1018,6 +1018,27 @@ fn box_rows_check<B: Backend>(p: &mut Pair<'_, B>) {
     for width in [5, 16] {
         box_rows_cases(p, width);
     }
+    // The K/V-cached pass's key gather (LongLive-H3): a slot's `[heads,
+    // rows, d]` into `[heads, keys, d]` at an offset, the rest untouched.
+    for d in [16, 32] {
+        let (be, cpu) = (p.be, &Cpu);
+        let mut r = Rng::new(93);
+        let (heads, rows, keys, at) = (3, 37, 101, 50);
+        let b = crate::dit::kv_gather(rows, at, keys, heads, d);
+        let src = r.normal(heads * rows * d);
+        let dst = r.normal(heads * keys * d);
+        let (gs, gd) = (be.upload(&src), be.upload(&dst));
+        be.box_rows(&gs, &gd, &b, false);
+        let (cs, cd) = (cpu.upload(&src), cpu.upload(&dst));
+        cpu.box_rows(&cs, &cd, &b, false);
+        p.record(
+            format!(
+                "box_rows K/V gather {rows} rows into {keys} keys at {at}, {heads} heads, d {d}"
+            ),
+            be.download(&gd),
+            cpu.download(&cd),
+        );
+    }
 }
 
 fn box_rows_cases<B: Backend>(p: &mut Pair<'_, B>, width: usize) {
@@ -1895,6 +1916,7 @@ fn models<B: Backend>(p: &mut Pair<'_, B>) {
         );
     }
     lora_check(p);
+    chunked_check(p);
     dit_check(
         p,
         Attention::Dense {
@@ -2125,6 +2147,92 @@ fn dit_check<B: Backend>(
         streamed,
         got,
     );
+}
+
+/// LongLive-H3's chunked sampler on the tiny DiT (`tiny_vsa`): 22 latent
+/// frames (five chunks, so the ring slot of chunk 1 is refilled by chunk 3
+/// and chunk 4 drops chunk 1), a 4×6 latent, two evaluations per chunk. The
+/// output is every evaluation's velocity, then the final video and audio
+/// latents.
+fn chunked_forward<B: Backend>(be: &B, attention: Attention, stream: bool) -> Vec<f32> {
+    use crate::chunked::{ChunkPlan, ChunkRun};
+    use h3_core::chunked::ChunkGeometry;
+    let cfg = H3Config::tiny_vsa();
+    let src = Synthetic { seed: 11 };
+    let dit = H3Dit::load(
+        be,
+        cfg.clone(),
+        &src,
+        &LoadOptions {
+            quant: WeightQuant::Native,
+            stream_blocks: stream,
+        },
+        &[],
+    )
+    .unwrap();
+    let g = ChunkGeometry::new(22, packing::audio_latents(73), 6).unwrap();
+    let plan = ChunkPlan::new(2, h3_core::schedule::Shifts::H3).unwrap();
+    let mut rng = Rng::new(5);
+    let text_rows = 6;
+    let text = dit.refine_text(be, &rng.normal(text_rows * cfg.text_dim));
+    let tables = dit
+        .adaln_tables(be, &src, &[], &plan.clocks(), None)
+        .unwrap();
+    let run = ChunkRun {
+        geometry: &g,
+        latent_hw: (4, 6),
+        plan: &plan,
+        attention,
+        ffn_chunk: 7,
+    };
+    let mut out = Vec::new();
+    let mut noise = Rng::new(9);
+    let fin = dit
+        .sample_chunked(be, &tables, &text, text_rows, &run, &mut noise, &mut |e| {
+            out.extend_from_slice(e.video);
+            out.extend_from_slice(e.audio);
+        })
+        .unwrap();
+    out.extend(fin.video);
+    out.extend(fin.audio);
+    out
+}
+
+fn chunked_check<B: Backend>(p: &mut Pair<'_, B>) {
+    let dense = Attention::Dense {
+        qk8: false,
+        pv8: false,
+    };
+    let got = chunked_forward(p.be, dense, false);
+    let want = chunked_forward(&Cpu, dense, false);
+    p.record(
+        "chunked sampler tiny (LongLive-H3)",
+        got.clone(),
+        want.clone(),
+    );
+    let streamed = chunked_forward(p.be, dense, true);
+    p.record("chunked sampler tiny streamed", streamed.clone(), want);
+    p.record_exact("chunked sampler tiny streamed == resident", streamed, got);
+    for (name, attention) in [
+        (
+            "qk8",
+            Attention::Dense {
+                qk8: true,
+                pv8: false,
+            },
+        ),
+        (
+            "qk8+pv8",
+            Attention::Dense {
+                qk8: true,
+                pv8: true,
+            },
+        ),
+    ] {
+        let got = chunked_forward(p.be, attention, false);
+        let want = chunked_forward(&Cpu, attention, false);
+        p.record(format!("chunked sampler tiny {name}"), got, want);
+    }
 }
 
 /// Unmerged LoRA branches (`Linear::apply` + `linear_add`): the tiny DiT with

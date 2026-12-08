@@ -54,6 +54,9 @@ pub enum Sampler {
     },
     /// Regen-2K refinement on explicit sigmas.
     Sigmas(Vec<f64>),
+    /// LongLive-H3's chunked autoregressive sampler ([`crate::chunked`]):
+    /// `nfe` evaluations per chunk, 8 chunks at 124 frames.
+    Chunked { nfe: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,6 +104,9 @@ pub struct Variant {
 }
 
 const BASE: &str = "MiniMaxAI/MiniMax-H3";
+
+/// LongLive-H3's chunks at its one released length (124 frames).
+pub const LONGLIVE_H3_CHUNKS: usize = 8;
 
 /// LongLive-Plug's few-step adapter as `scripts/reference/convert_longlive_plug.py`
 /// writes it next to the release's `generator_lora.pt`.
@@ -344,6 +350,22 @@ impl Variant {
                 reference_regions: false,
             },
             Variant {
+                name: "longlive-h3".into(),
+                repo: "Andyson/LongLive-H3".into(),
+                summary: "LongLive-H3: a chunked autoregressive distillation of the base (LoRA merged into a diffusers transformer/), T2VA at 1344×768, 124 frames: 8 chunks of 5 latent frames × 3 x0-and-renoise evaluations shifted 12 / 3, each chunk attending to the text, chunk 0, the two chunks before it and itself (K/V-cached), dense attention, CFG 1; text encoder and VAEs from the base tree".into(),
+                transformer_dir: "transformer".into(),
+                base_repo: BASE.into(),
+                config: H3Config::h3(),
+                sampler: Sampler::Chunked { nfe: crate::chunked::DEFAULT_NFE },
+                shifts: Shifts::H3,
+                vsa: None,
+                adapters: vec![],
+                tasks: vec![Task::T2va],
+                nvfp4: false,
+                pika_buckets: false,
+                reference_regions: false,
+            },
+            Variant {
                 name: "regen-2k".into(),
                 repo: "Efficient-Large-Model/Open-H3-Regenerate-2K".into(),
                 summary: "Open-H3-Regenerate-2K: 768p draft → 2560×1440 through a 3-D latent upscaler, rank-576 LoRA and Sharp curve branches, 3 Euler forwards".into(),
@@ -385,6 +407,7 @@ impl Variant {
             "pika" | "pika-h3-flex" | "flex" => "pika-flex",
             "pika-plug" | "pika-4step" | "pika-draft" => "pika-plug4",
             "regen" | "regenerate-2k" | "2k" => "regen-2k",
+            "longlive" | "llh3" | "longlive-chunked" => "longlive-h3",
             o => o,
         };
         Variant::all()
@@ -409,11 +432,13 @@ impl Variant {
             Sampler::Uniform(p) => p - 1,
             Sampler::Pdd { indices, .. } => indices.len() - 1,
             Sampler::Sigmas(s) => s.len() - 1,
+            Sampler::Chunked { nfe } => nfe * LONGLIVE_H3_CHUNKS,
         }
     }
 
     /// The video and audio schedules of the preset (PDD and Regen carry
-    /// their own structures: [`schedule::PddPlan`] / [`schedule::regen_sigmas`]).
+    /// their own structures: [`schedule::PddPlan`] / [`schedule::regen_sigmas`];
+    /// a chunked sampler's are one chunk's evaluations).
     pub fn schedules(&self) -> Result<(Schedule, Schedule)> {
         match &self.sampler {
             Sampler::Rungs(r) => Ok((
@@ -431,6 +456,16 @@ impl Variant {
             Sampler::Pdd { indices, .. } => {
                 Ok(schedule::PddPlan::new(indices, self.shifts)?.schedules())
             }
+            Sampler::Chunked { nfe } => Ok((
+                Schedule::from_sigmas(
+                    crate::chunked::chunk_sigmas(*nfe, self.shifts.video as f64)?,
+                    StepRule::Renoise,
+                )?,
+                Schedule::from_sigmas(
+                    crate::chunked::chunk_sigmas(*nfe, self.shifts.audio as f64)?,
+                    StepRule::Renoise,
+                )?,
+            )),
             Sampler::Sigmas(s) => {
                 let v: Vec<f32> = s.iter().map(|&x| x as f32).collect();
                 Ok((
@@ -561,10 +596,24 @@ mod tests {
         assert_eq!(plug.schedules().unwrap().0.rule, StepRule::Renoise);
         assert_eq!(plug.adapters.len(), 1);
         assert!(Variant::by_name("wan").is_err());
+        let ll = Variant::by_name("longlive").unwrap();
+        assert_eq!((ll.name.as_str(), ll.forwards()), ("longlive-h3", 24));
+        assert_eq!(
+            ll.schedules().unwrap().0.sigmas,
+            [1.0, 0.96, 0.857_142_87, 0.0]
+        );
+        assert_eq!(
+            ll.schedules().unwrap().1.sigmas,
+            [1.0, 0.857_142_87, 0.6, 0.0]
+        );
         for v in Variant::all() {
             let (vs, as_) = v.schedules().unwrap();
-            assert_eq!(vs.steps(), v.forwards(), "{}", v.name);
-            assert!(as_.steps() <= v.forwards());
+            let per_clip = match v.sampler {
+                Sampler::Chunked { .. } => LONGLIVE_H3_CHUNKS,
+                _ => 1,
+            };
+            assert_eq!(vs.steps() * per_clip, v.forwards(), "{}", v.name);
+            assert!(as_.steps() * per_clip <= v.forwards());
         }
     }
 

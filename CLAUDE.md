@@ -414,6 +414,26 @@ State and invariants only; the reasoning is in `docs/design.md`.
   `norm_out.linear`: the AdaLN tables run them as a branch, and a `--tables`
   file computed for another variant is refused when an adapter touches the
   modulation.
+- LongLive-H3 (`--variant longlive-h3`, aliases `longlive` / `llh3`;
+  `Andyson/LongLive-H3`, a merged Diffusers `transformer/` with the base
+  manifest's 638 keys, any other tensor an error; text encoder, tokenizer
+  and VAEs from h3-base via `--model-dir`, the tree via `--variant-dir`):
+  `Sampler::Chunked { nfe }`, 8 chunks (video edges `0, 5, …, 35, 37`,
+  audio `ceil(i·85/3)` then 207) × 3 evaluations (`--steps 3 | 4`),
+  sigmas shifted 12 / 3, x0-prediction with fresh noise per stage, CFG 1,
+  T2VA at 124 frames only, dense attention only (VSA refused). Chunk `c`
+  attends to text, chunk 0, `c − 2`, `c − 1`, itself; text to text; so the
+  K/V cache (`H3Dit::forward_pass`, `KvCache`: slots text, chunk 0, ring
+  `2 + c mod 2`, every layer gathers before it writes) is the release's
+  recompute-everything forward exactly, not an approximation. Context
+  chunks run once at clock 0.999 on `0.999·clean + 0.001·noise`. Noise is
+  h3's `Rng` in the release's draw order (no seed parity with torch).
+  Held to the release's own sampler (`make_longlive_h3_fixture.py`,
+  torch 2.15.0+cpu / diffusers 0.43.0, `parity_longlive_h3.rs`: all 24
+  evaluations and the final latents ~3e-7); `h3 check` has dense,
+  streamed == resident, qk8 and pv8 chunked cases. K/V cache ~21 GiB bf16
+  at 768p (`h3 plan`). Not yet run on real weights or a GPU; the GPU-round
+  commands are in `docs/design.md`.
 - Draft tier: `--variant draft` is `h3-plug4` (LongLive-Plug's 4-step
   distillation), `--tier 480p | 768p` sets any variant's canvas (832×480 /
   1344×768 at 16:9). A draft is refined with `h3 regen2k --draft`, which

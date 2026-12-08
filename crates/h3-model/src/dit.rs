@@ -446,22 +446,16 @@ impl<B: Backend> PassInput<'_, B> {
     }
 }
 
-/// Copy `rows` rows of `[heads, rows, d]` into `[heads, keys, d]` at row `at`.
-#[allow(clippy::too_many_arguments)]
-fn gather_heads<B: Backend>(
-    be: &B,
-    src: &B::Buf,
+/// The [`h3_core::backend::BoxRows`] gather of `rows` rows of `[heads, rows,
+/// d]` into `[heads, keys, d]` at row `at` (a K/V-cached pass's key buffer).
+pub fn kv_gather(
     rows: usize,
-    dst: &B::Buf,
     at: usize,
     keys: usize,
     heads: usize,
     d: usize,
-) {
-    if rows == 0 {
-        return;
-    }
-    let b = h3_core::backend::BoxRows {
+) -> h3_core::backend::BoxRows {
+    h3_core::backend::BoxRows {
         grid: (1, 1, rows),
         t: (0, 1),
         y: (0, 1),
@@ -477,8 +471,23 @@ fn gather_heads<B: Backend>(
         packed_win: 0,
         packed_head: keys,
         packed_row: 1,
-    };
-    be.box_rows(src, dst, &b, false);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_heads<B: Backend>(
+    be: &B,
+    src: &B::Buf,
+    rows: usize,
+    dst: &B::Buf,
+    at: usize,
+    keys: usize,
+    heads: usize,
+    d: usize,
+) {
+    if rows > 0 {
+        be.box_rows(src, dst, &kv_gather(rows, at, keys, heads, d), false);
+    }
 }
 
 impl<B: Backend> H3Dit<B> {

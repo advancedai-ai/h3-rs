@@ -6,6 +6,7 @@
 
 use crate::{
     audio_vae::{AudioLatents, AudioVae},
+    chunked::{ChunkPlan, ChunkRun},
     dit::{Attention, H3Dit, OutputHeads, StepMods, Workspace},
     taeh3::TaeH3,
     vae::{Posterior, Tiling, VideoVae, Volume},
@@ -70,11 +71,14 @@ impl Prompt {
 }
 
 /// How the denoising loop walks its timesteps.
+#[derive(Clone)]
 pub enum SamplerPlan {
     /// Video and audio schedules of equal length; `rule` Euler or Renoise.
     Schedules { video: Schedule, audio: Schedule },
     /// Fused PDD heads over node sigmas.
     Pdd(PddPlan),
+    /// LongLive-H3's chunked autoregressive sampler ([`crate::chunked`]).
+    Chunked(ChunkPlan),
 }
 
 pub struct Request {
@@ -419,6 +423,11 @@ impl<B: Backend> Pipeline<B> {
         let (video_sched, audio_sched) = match &req.sampler {
             SamplerPlan::Schedules { video, audio } => (video.clone(), audio.clone()),
             SamplerPlan::Pdd(p) => p.schedules(),
+            SamplerPlan::Chunked(_) => {
+                return Err(Error::Config(
+                    "a chunked plan runs through Pipeline::denoise_chunked".into(),
+                ));
+            }
         };
         if video_sched.steps() != audio_sched.steps() {
             return Err(Error::Config(
@@ -592,6 +601,97 @@ impl<B: Backend> Pipeline<B> {
         Ok((latent, audio))
     }
 
+    /// LongLive-H3: T2VA through the chunked sampler ([`crate::chunked`]),
+    /// noise from the request's seed in the release's draw order. Returns the
+    /// target latent and audio rows like [`Pipeline::denoise`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_chunked(
+        &self,
+        be: &B,
+        src: &dyn WeightSource,
+        adapters: &[Adapter],
+        tables: Option<&crate::dit::AdalnTables>,
+        req: &Request,
+        plan: &ChunkPlan,
+        t: &mut Timings,
+        on: &mut dyn FnMut(Event<'_>),
+    ) -> Result<(Volume, Vec<f32>)> {
+        let cfg = &self.dit.cfg;
+        if !req.keyframes.is_empty() || !req.references.is_empty() || req.continuation.is_some() {
+            return Err(Error::Config(
+                "the chunked sampler (LongLive-H3) is text-to-video+audio only".into(),
+            ));
+        }
+        if req.prompt.tags.iter().any(|&g| g != TEXT_TAG) {
+            return Err(Error::Config(
+                "the chunked sampler takes a text-only prompt".into(),
+            ));
+        }
+        let g = &req.geometry;
+        if g.frames != h3_core::packing::MIN_ALIGNED_FRAMES {
+            return Err(Error::Geometry(format!(
+                "LongLive-H3 is released for {} frames only (8 chunks), not {}",
+                h3_core::packing::MIN_ALIGNED_FRAMES,
+                g.frames
+            )));
+        }
+        let ratio = self.vae.as_ref().map_or(16, |v| v.spatial_ratio());
+        g.validate(ratio)?;
+        let (lt, lh, lw) = g.latent(ratio);
+        let (_, ph, pw) = cfg.patch;
+        let geo =
+            h3_core::chunked::ChunkGeometry::new(lt, g.audio_latents(), (lh / ph) * (lw / pw))?;
+        let t0 = Instant::now();
+        let text_rows = req.prompt.rows(cfg.text_dim);
+        let text = self.dit.refine_text(be, &req.prompt.embeds);
+        be.sync();
+        t.prepare_s = t0.elapsed().as_secs_f64();
+        let t1 = Instant::now();
+        let clocks = plan.clocks();
+        let computed;
+        let tables = match tables {
+            Some(tb) => {
+                if !tb.covers(&clocks) {
+                    return Err(Error::Config(format!(
+                        "the AdaLN table file lacks some of this run's timesteps ({clocks:?}); recompute it with `h3 adaln-tables`"
+                    )));
+                }
+                tb
+            }
+            None => {
+                computed = self.dit.adaln_tables(be, src, adapters, &clocks, None)?;
+                &computed
+            }
+        };
+        be.sync();
+        t.adaln_s = t1.elapsed().as_secs_f64();
+        let rows: usize = text_rows + (0..geo.chunks()).map(|c| geo.rows(c)).sum::<usize>();
+        on(Event::Prepared {
+            secs: t.prepare_s + t.adaln_s,
+            tokens: rows,
+        });
+        let run = ChunkRun {
+            geometry: &geo,
+            latent_hw: (lh, lw),
+            plan,
+            attention: req.attention,
+            ffn_chunk: req.ffn_chunk,
+        };
+        let mut rng = Rng::new(req.seed);
+        let out =
+            self.dit
+                .sample_chunked(be, tables, &text, text_rows, &run, &mut rng, &mut |e| {
+                    t.steps_s.push(e.secs);
+                    on(Event::Step {
+                        index: e.index,
+                        total: e.total,
+                        secs: e.secs,
+                    });
+                })?;
+        let latent = unpatch_rows(&out.video, cfg.in_channels, lt, lh, lw, cfg.patch);
+        Ok((latent, out.audio))
+    }
+
     /// Decode the target latent (normalised `[C, T, H, W]`) to 8-bit frames.
     pub fn decode_video(
         &self,
@@ -721,6 +821,7 @@ impl<B: Backend> Pipeline<B> {
         let (video_sched, audio_sched) = match &req.sampler {
             SamplerPlan::Schedules { video, audio } => (video.clone(), audio.clone()),
             SamplerPlan::Pdd(p) => p.schedules(),
+            SamplerPlan::Chunked(p) => return Ok(p.clocks()),
         };
         let mut all = vec![KEYFRAME_NOISE_AUG, 1.0];
         for i in 0..video_sched.steps() {
@@ -745,13 +846,20 @@ impl<B: Backend> Pipeline<B> {
         on: &mut dyn FnMut(Event<'_>),
     ) -> Result<Generation> {
         let mut t = Timings::default();
-        let prep = self.prepare(be, req)?;
-        let (latent, audio_rows) =
-            self.denoise(be, src, adapters, tables, req, &prep, &mut t, on)?;
+        let (latent, audio_rows, num_audio) = if let SamplerPlan::Chunked(plan) = &req.sampler {
+            let (latent, audio) =
+                self.denoise_chunked(be, src, adapters, tables, req, plan, &mut t, on)?;
+            (latent, audio, req.geometry.audio_latents())
+        } else {
+            let prep = self.prepare(be, req)?;
+            let (latent, audio) =
+                self.denoise(be, src, adapters, tables, req, &prep, &mut t, on)?;
+            (latent, audio, prep.layout.num_audio_latents)
+        };
         let (frames, width, height, rgb) =
             self.decode_video(be, &latent, req.tiling, req.preview, &mut t, on)?;
         let audio = if self.audio_vae.is_some() {
-            let a = self.decode_audio(be, &audio_rows, prep.layout.num_audio_latents, &mut t)?;
+            let a = self.decode_audio(be, &audio_rows, num_audio, &mut t)?;
             on(Event::Audio {
                 sample_rate: self.audio_vae.as_ref().unwrap().cfg.sample_rate,
                 stereo: &a,
@@ -883,5 +991,63 @@ mod tests {
             .unwrap();
         assert_eq!((out.width, out.height), (64, 32));
         assert!(out.frames > 0 && out.rgb.len() == out.frames * 64 * 32 * 3);
+    }
+
+    /// LongLive-H3's chunked sampler through `generate` on the tiny pipeline:
+    /// T2VA at 124 frames, decoded; other tasks and lengths are refused.
+    #[test]
+    fn chunked_t2va_generates() {
+        let be = Cpu;
+        let cfg = H3Config::tiny();
+        let src = Synthetic { seed: 1 };
+        let pipe = Pipeline {
+            dit: H3Dit::load(&be, cfg.clone(), &src, &Default::default(), &[]).unwrap(),
+            vae: Some(VideoVae::load(&be, VideoVaeConfig::tiny(), &src, false, true).unwrap()),
+            audio_vae: Some(
+                AudioVae::load(&be, AudioVaeConfig::tiny(), &src, false, true).unwrap(),
+            ),
+            tae: Some(TaeH3::load(&be, TaeH3Config::tiny(), &src).unwrap()),
+        };
+        let plan = crate::chunked::ChunkPlan::new(3, h3_core::schedule::Shifts::H3).unwrap();
+        let mut r = Rng::new(3);
+        let mut req = Request {
+            prompt: Prompt::text_only(r.normal(4 * cfg.text_dim), cfg.text_dim),
+            geometry: Geometry {
+                width: 64,
+                height: 32,
+                frames: 124,
+            },
+            seed: 7,
+            keyframes: vec![],
+            references: vec![],
+            continuation: None,
+            sampler: SamplerPlan::Chunked(plan.clone()),
+            attention: Attention::Dense {
+                qk8: false,
+                pv8: false,
+            },
+            dense_first_steps: 0,
+            ffn_chunk: usize::MAX,
+            tiling: None,
+            preview: true,
+        };
+        assert_eq!(pipe.timesteps_of(&req).unwrap(), plan.clocks());
+        let mut steps = 0;
+        let out = pipe
+            .generate(&be, &src, &[], None, &req, &mut |e| {
+                if let Event::Step { total, .. } = e {
+                    assert_eq!(total, 24);
+                    steps += 1;
+                }
+            })
+            .unwrap();
+        assert_eq!(steps, 24);
+        assert_eq!((out.width, out.height), (64, 32));
+        assert!(out.frames > 0 && out.audio.is_some());
+        req.geometry.frames = 141;
+        assert!(
+            pipe.generate(&be, &src, &[], None, &req, &mut |_| {})
+                .is_err()
+        );
     }
 }

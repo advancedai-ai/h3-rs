@@ -23,6 +23,9 @@ use crate::{
     packing::{self, AUDIO_CHANNELS, Layout, TEXT_TAG},
 };
 
+/// One chunk's rotary positions (`[t, h, w]` per row, audio rows first).
+pub type ChunkPositions = Vec<[f64; 3]>;
+
 /// The clean clock of text and of every finished (context) chunk; a context
 /// chunk's input is `0.999 · clean + (1 − 0.999) · context noise` (f32).
 pub const CONTEXT_CLOCK: f32 = 0.999;
@@ -151,7 +154,7 @@ impl ChunkGeometry {
         latent_h: usize,
         latent_w: usize,
         patch: (usize, usize, usize),
-    ) -> Result<(Vec<[f64; 3]>, Vec<Vec<[f64; 3]>>)> {
+    ) -> Result<(Vec<[f64; 3]>, Vec<ChunkPositions>)> {
         let n = self.audio_latents();
         let layout: Layout = packing::build_layout(
             &vec![TEXT_TAG; text],
@@ -220,12 +223,9 @@ mod tests {
         assert_eq!(g.chunks(), 8);
         assert_eq!(
             chunk_sigmas(3, 12.0).unwrap(),
-            [1.0, 0.959_999_978_542_327_9, 0.857_142_865_657_806_4, 0.0]
+            [1.0, 0.96, 0.857_142_87, 0.0]
         );
-        assert_eq!(
-            chunk_sigmas(3, 3.0).unwrap(),
-            [1.0, 0.857_142_865_657_806_4, 0.600_000_023_841_857_9, 0.0]
-        );
+        assert_eq!(chunk_sigmas(3, 3.0).unwrap(), [1.0, 0.857_142_87, 0.6, 0.0]);
         // 124 frames at the release's canvas give these latents.
         assert_eq!(packing::video_latent_frames(124).unwrap(), 37);
         assert_eq!(packing::audio_latents(124), 207);
@@ -261,14 +261,14 @@ mod tests {
         let (text, chunks) = g.positions(4, 4, 6, (1, 2, 2)).unwrap();
         assert_eq!(text[3], [3.0, 0.0, 0.0]);
         let layout = packing::build_layout(&[TEXT_TAG; 4], 12, 4, 6, 65, (1, 2, 2), &[]).unwrap();
-        for c in 0..3 {
-            assert_eq!(chunks[c].len(), g.rows(c));
+        for (c, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.len(), g.rows(c));
             // Channel 1's first audio row of the chunk.
             let a = g.audio(c);
-            assert_eq!(chunks[c][a.len()], layout.position_ids[4 + 65 + a.start]);
+            assert_eq!(chunk[a.len()], layout.position_ids[4 + 65 + a.start]);
             // The chunk's first video row: the base spatial grid.
             let v = layout.position_ids[4 + 130 + g.video_rows(c).start];
-            let p = chunks[c][2 * a.len()];
+            let p = chunk[2 * a.len()];
             assert_eq!((p[1], p[2]), (v[1], v[2]));
             assert!((p[0] - v[0]).abs() < 1e-12);
         }

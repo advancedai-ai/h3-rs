@@ -1251,6 +1251,34 @@ pub fn qwen3vl_manifest(cfg: &Qwen3VlConfig) -> Manifest {
     v
 }
 
+/// Names a checkpoint stores that `manifest` does not account for: neither
+/// a manifest name nor a stored form of a manifest module's tensor (a name
+/// under `<module>.`, e.g. `….to_q.weight.mx8`; never a `lora*` tensor, which
+/// would be an adapter left unmerged). A diffusers tree of a full
+/// DiT (LongLive-H3's `transformer/`) holds exactly the manifest.
+pub fn unexpected<'a>(
+    names: impl Iterator<Item = &'a str>,
+    manifest: &[(String, Vec<usize>)],
+) -> Vec<String> {
+    let exact: std::collections::HashSet<&str> = manifest.iter().map(|(n, _)| n.as_str()).collect();
+    // Modules: manifest names without their last component (`.weight`, `.bias`).
+    let modules: std::collections::HashSet<&str> = manifest
+        .iter()
+        .filter_map(|(n, _)| n.rsplit_once('.').map(|(m, _)| m))
+        .collect();
+    let mut out: Vec<String> = names
+        .filter(|n| {
+            // An unmerged adapter pair is never a stored form: report it.
+            n.split('.').any(|c| c.starts_with("lora"))
+                || (!exact.contains(n)
+                    && !n.match_indices('.').any(|(i, _)| modules.contains(&n[..i])))
+        })
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out
+}
+
 /// Names in `manifest` that `src` lacks (plain, quantized or weight-normed).
 pub fn missing(src: &dyn WeightSource, manifest: &[(String, Vec<usize>)]) -> Vec<String> {
     let table = src.contains(ADALN_TABLE_KEY);
@@ -1279,6 +1307,31 @@ pub fn manifest_params(m: &Manifest) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unexpected_names_are_reported() {
+        let m = h3_manifest(&H3Config::tiny(), false);
+        let names: Vec<String> = m
+            .iter()
+            .map(|(n, _)| n.clone())
+            .chain([
+                "transformer_blocks.0.attn.to_q.weight.mx8".to_string(),
+                "transformer_blocks.0.attn.to_q.lora_A.weight".to_string(),
+                "transformer_blocks.0.extra.weight".to_string(),
+                "vace_blocks.0.proj.weight".to_string(),
+            ])
+            .collect();
+        // Stored forms under a manifest module pass; an unmerged LoRA pair and
+        // foreign modules are reported.
+        assert_eq!(
+            unexpected(names.iter().map(String::as_str), &m),
+            [
+                "transformer_blocks.0.attn.to_q.lora_A.weight",
+                "transformer_blocks.0.extra.weight",
+                "vace_blocks.0.proj.weight"
+            ]
+        );
+    }
 
     #[test]
     fn h3_manifest_matches_param_count() {
