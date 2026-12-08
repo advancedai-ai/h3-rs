@@ -160,20 +160,20 @@ kernel void fw_elementwise(
                 t0 = min(uint(floor(src)), p[8] - 1u); t1 = min(t0 + 1u, p[8] - 1u); lt = src - float(t0);
             }
             uint y0 = yo; uint y1 = yo; float ly = 0.0f;
-            if (p[11] != p[15]) {
-                float src = fmax(float(p[11]) / float(p[15]) * (float(yo) + 0.5f) - 0.5f, 0.0f);
-                y0 = min(uint(floor(src)), p[11] - 1u); y1 = min(y0 + 1u, p[11] - 1u); ly = src - float(y0);
+            if (p[9] != p[15]) {
+                float src = fmax(float(p[9]) / float(p[15]) * (float(yo) + 0.5f) - 0.5f, 0.0f);
+                y0 = min(uint(floor(src)), p[9] - 1u); y1 = min(y0 + 1u, p[9] - 1u); ly = src - float(y0);
             }
             uint x0 = xo; uint x1 = xo; float lx = 0.0f;
-            if (p[12] != p[16]) {
-                float src = fmax(float(p[12]) / float(p[16]) * (float(xo) + 0.5f) - 0.5f, 0.0f);
-                x0 = min(uint(floor(src)), p[12] - 1u); x1 = min(x0 + 1u, p[12] - 1u); lx = src - float(x0);
+            if (p[10] != p[16]) {
+                float src = fmax(float(p[10]) / float(p[16]) * (float(xo) + 0.5f) - 0.5f, 0.0f);
+                x0 = min(uint(floor(src)), p[10] - 1u); x1 = min(x0 + 1u, p[10] - 1u); lx = src - float(x0);
             }
             uint b = cc * p[8];
-            float c00 = mix(y[((b + t0) * p[11] + y0) * p[12] + x0], y[((b + t0) * p[11] + y0) * p[12] + x1], lx);
-            float c01 = mix(y[((b + t0) * p[11] + y1) * p[12] + x0], y[((b + t0) * p[11] + y1) * p[12] + x1], lx);
-            float c10 = mix(y[((b + t1) * p[11] + y0) * p[12] + x0], y[((b + t1) * p[11] + y0) * p[12] + x1], lx);
-            float c11 = mix(y[((b + t1) * p[11] + y1) * p[12] + x0], y[((b + t1) * p[11] + y1) * p[12] + x1], lx);
+            float c00 = mix(y[((b + t0) * p[9] + y0) * p[10] + x0], y[((b + t0) * p[9] + y0) * p[10] + x1], lx);
+            float c01 = mix(y[((b + t0) * p[9] + y1) * p[10] + x0], y[((b + t0) * p[9] + y1) * p[10] + x1], lx);
+            float c10 = mix(y[((b + t1) * p[9] + y0) * p[10] + x0], y[((b + t1) * p[9] + y0) * p[10] + x1], lx);
+            float c11 = mix(y[((b + t1) * p[9] + y1) * p[10] + x0], y[((b + t1) * p[9] + y1) * p[10] + x1], lx);
             x[i] = mix(mix(c00, c01, ly), mix(c10, c11, ly), lt);
             break;
         }
