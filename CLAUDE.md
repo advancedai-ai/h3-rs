@@ -2,8 +2,8 @@
 
 State and invariants only; the reasoning is in `docs/design.md`.
 
-- One op vocabulary (`h3_core::Backend`), three implementations. A new op
-  means: CPU reference, WGSL kernel, CUDA kernel, and a case in
+- One op vocabulary (`h3_core::Backend`), four implementations. A new op
+  means: CPU reference, WGSL kernel, CUDA kernel, MSL kernel, and a case in
   `h3-model/src/check.rs`, all in the same change.
 - The CPU backend is ground truth. GPU code is trusted only after
   `h3 check --backend <b>` passes on that hardware. Both pass on an RTX
@@ -11,7 +11,11 @@ State and invariants only; the reasoning is in `docs/design.md`.
   (`docs/runs/2026-11-06-vast-a6000-first-gpu`). The WebGPU suite also runs
   on lavapipe in CI, including a forced-64-KiB-binding pass that exercises
   the row-chunked GEMM / head_split paths; CUDA kernels are NVRTC-compiled
-  in `cargo test -p h3-cuda`. Neither has run on AMD / Apple.
+  in `cargo test -p h3-cuda`. Neither has run on AMD / Apple. Metal
+  (`crates/h3-metal`, `--backend metal`, `docs/metal.md`) is implemented
+  and checks clean on Linux / darwin-target, but `h3 check --backend metal`
+  has **not yet run on a Mac** — see `docs/nomac-test.md`. Until it does,
+  Auto never picks Metal; it is explicit-only.
 - No speed claim without a measurement on named hardware (card, driver,
   power limit) recorded under `docs/runs/`. 1344×768×124, VSA 0.8, per
   block / per real FastH3-V2 forward: RTX A6000 470 ms / 25.1 s (int8), L40S
