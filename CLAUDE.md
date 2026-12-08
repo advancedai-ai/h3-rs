@@ -292,7 +292,14 @@ State and invariants only; the reasoning is in `docs/design.md`.
   (`docs/runs/2026-11-24-runpod-parity`; caches cannot be dropped in a pod);
   staging is what pays. EU-RO-1 stock is intermittent
   for every card: hunt with a retry loop, never two pods on the volume at
-  once.
+  once. Without the volume (`pod.py GPU - - …`: no volume and no
+  `dataCenterId`, any data centre with stock) the boot fetches the
+  `H3_R2="TREE[@REV][:SUB,…] …"` trees from `fv-weights/weights/<TREE>/`
+  (the newest revision folder unless pinned; folders wrapping one more
+  folder are nested trees) onto `/w/<TREE>` with weights-rs's `weights
+  plan -j 32` before READY, curl per file if that fails
+  (`scripts/runpod/README.md`); a mounted `/workspace/weights` means the
+  volume path, unchanged.
 - WebGPU binds any activation over `max_storage_buffer_binding_size` (2 GiB
   on NVIDIA; the fused QKV is 3.3 GB at 38k tokens) as aligned row
   sub-ranges in `linear` / `head_split`; the FFN chunk is capped by
@@ -418,6 +425,30 @@ State and invariants only; the reasoning is in `docs/design.md`.
   `norm_out.linear`: the AdaLN tables run them as a branch, and a `--tables`
   file computed for another variant is refused when an adapter touches the
   modulation.
+- LongLive-H3 (`--variant longlive-h3`, aliases `longlive` / `llh3`;
+  `Andyson/LongLive-H3`, a merged Diffusers `transformer/` with the base
+  manifest's 638 keys, any other tensor an error; text encoder, tokenizer
+  and VAEs from h3-base via `--model-dir`, the tree via `--variant-dir`):
+  `Sampler::Chunked { nfe }`, 8 chunks (video edges `0, 5, …, 35, 37`,
+  audio `ceil(i·85/3)` then 207) × 3 evaluations (`--steps 3 | 4`),
+  sigmas shifted 12 / 3, x0-prediction with fresh noise per stage, CFG 1,
+  T2VA at 124 frames only, dense attention only (VSA refused). Chunk `c`
+  attends to text, chunk 0, `c − 2`, `c − 1`, itself; text to text; so the
+  K/V cache (`H3Dit::forward_pass`, `KvCache`: slots text, chunk 0, ring
+  `2 + c mod 2`, every layer gathers before it writes) is the release's
+  recompute-everything forward exactly, not an approximation. Context
+  chunks run once at clock 0.999 on `0.999·clean + 0.001·noise`. Noise is
+  h3's `Rng` in the release's draw order (no seed parity with torch).
+  Held to the release's own sampler (`make_longlive_h3_fixture.py`,
+  torch 2.15.0+cpu / diffusers 0.43.0, `parity_longlive_h3.rs`: all 24
+  evaluations and the final latents ~3e-7); `h3 check` has dense,
+  streamed == resident, qk8 and pv8 chunked cases. K/V cache ~21 GiB bf16
+  at 768p (`h3 plan`). RTX PRO 6000 Server Edition (600 W, 595.112.07;
+  `docs/runs/2026-12-08-runpod-pro6000-longlive-h3`): 204 / 204 CUDA
+  checks; bf16 denoise 28.4 s + decode 8.9 s at 66 GB peak, `--weights
+  mxfp8 --pv8 --fast-vae` 20.1 + 2.5 s (23.0 s after the prompt, 50 GB),
+  `--stream-blocks` 31.3 s at 31 GB and byte-identical to resident;
+  every recipe clean with audio, the 8-bit ones other samples (14–18 dB).
 - Draft tier: `--variant draft` is `h3-plug4` (LongLive-Plug's 4-step
   distillation), `--tier 480p | 768p` sets any variant's canvas (832×480 /
   1344×768 at 16:9). A draft is refined with `h3 regen2k --draft`, which

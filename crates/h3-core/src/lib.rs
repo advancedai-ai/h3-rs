@@ -6,6 +6,7 @@
 //! Nothing here allocates device memory.
 
 pub mod backend;
+pub mod chunked;
 pub mod config;
 pub mod export;
 pub mod lora;

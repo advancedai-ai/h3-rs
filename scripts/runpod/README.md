@@ -23,6 +23,28 @@ V2 recipe's 103 GB in 70 s) and the loads then run at NVMe speed; from
 the volume the mmap loader reads at 0.2 GB/s
 (`docs/runs/2026-11-13-runpod-pro6000-stage`).
 
+Without the volume (`pod.py GPU - - NAME start.txt DISK`: no volume, no
+`dataCenterId`, so any data centre with stock), name the trees for R2:
+
+    H3_R2="h3-8step-mxfp8 h3-8step:text_encoder,tokenizer,vae,audio_vae" \
+      python3 scripts/runpod/make_boot.py h3-bin > start.txt
+    python3 scripts/runpod/pod.py "NVIDIA RTX PRO 6000 Blackwell Server Edition" - - h3-rs start.txt 300
+
+`make_boot.py` lists `fv-weights/weights/<TREE>/<REV>/`, presigns every
+object for 8 h and writes the plan (`URL SIZE /w/<TREE>/<path>`) into the
+boot script; the boot fetches it with weights-rs's `weights plan -j 32`
+(the release binary, or `<run>/bin/weights` when uploaded; any failure
+falls back to curl per file, skipping files already at their size) before
+READY, and logs the size and seconds. `TREE@REV` pins a revision; without
+it the revision folder with the newest object is taken (folders that only
+wrap one more folder are nested trees, e.g. `h3-base/text_encoder_fp8`).
+`TREE:SUB,…` keeps only those top-level entries. The boot decides by
+itself: `/workspace/weights` present means the volume (links, `H3_STAGE`;
+`H3_R2` ignored), else the R2 plan. Trees that only live on the volume
+(the fox assets and AdaLN tables under `h3-rs/`) go through `rr.py upload`
+instead. `make_boot.py … --dry-run` writes `/tmp/h3-runpod-boot.sh` and
+prints the plan's keys and paths without uploading anything.
+
 The volume `fv-weights-h3-ltx-500` (EU-RO-1) is shared with fastvideo-rs,
 whose fetcher lays trees out as `/workspace/weights/<tree>/` with
 `.complete` and `.fv-revision` markers; writes there are add-only (never

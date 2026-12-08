@@ -56,9 +56,11 @@ L = ["#!/bin/bash", "set -u", "LOG=/root/boot.log", "exec >>$LOG 2>&1",
 L += [f"{u} {z} {p}" for u, z, p in files]
 L += ["EOF2",
       ("(T0=$(date +%s); "
-       + (f"curl -sfL -o /w/weights {shlex.quote(wbin_url)} && chmod +x /w/weights && "
-          "{ /w/weights plan /root/files.txt -j 32 --progress 30 || echo 'FAILED weights plan'; } || " if wbin_url else "")
-       + "awk '{print $1, $3}' /root/files.txt | xargs -P 8 -n 2 sh -c 'mkdir -p \"$(dirname \"$1\")\" && curl -sf --retry 5 -o \"$1\" \"$0\" || echo \"FAILED $1\"'; "
+       # Any failure of the CLI falls back to curl per file, skipping files already at their size.
+       + (f"{{ curl -sfL -o /w/weights {shlex.quote(wbin_url)} && chmod +x /w/weights && "
+          "{ /w/weights plan /root/files.txt -j 32 --progress 30 || { echo 'FAILED weights plan: curl per file'; false; }; }; } || " if wbin_url else "")
+       + "xargs -P 8 -n 3 sh -c '[ \"$(stat -c %s \"$2\" 2>/dev/null)\" = \"$1\" ] || "
+         "{ mkdir -p \"$(dirname \"$2\")\" && curl -sf --retry 5 -o \"$2\" \"$0\"; } || echo \"FAILED $2\"' < /root/files.txt; "
       'echo "weights $(du -sh /w | cut -f1) in $(( $(date +%s) - T0 ))s"; touch /w/weights.done) &'),
       'up $LOG "$LOGPUT"', "echo READY",
       "CMD=(" + " ".join(shlex.quote(get(B, f"{run}/cmd/{i}.sh")) for i in range(1, N + 1)) + ")",

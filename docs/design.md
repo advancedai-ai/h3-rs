@@ -51,6 +51,7 @@ of gathering.
 | `fasth3-omni` | FastVideo-FastH3-Omni-8-Step-V1 (`transformer_ref`) | PDD: 32 fine intervals, node indices 0,4,…,32; fused heads per block, initial noise ×0.999 | VSA 0.9 tile 128, reference regions at keep rate 0.1 | Ref2VA only |
 | `pika-flex` | Pika-Labs/Pika-H3-Flex adapters over the base | renoise knots 1000/750/500/250/100/40, noise from seed + 1 | dense | 480p / 768p buckets, both keyframes cover-cropped |
 | `regen-2k` | Open-H3-Regenerate-2K | sigmas 0.909375, 6/7, 2/3, 0 (Euler), video clock only, silent audio conditions | VSA optional | latent upscaler to 90×160, rank-576 LoRA, Sharp curve AdaLN branches (`adaln_t_table.bin` is fetched separately), decoded by the base model's 36-block VAE as in FastVideo's pipeline, or by the release's `vae_fast/` Sol decoder with `--fast-vae` (`fast_vae.rs`), 124 frames trimmed to 121 |
+| `longlive-h3` (`longlive`, `llh3`) | Andyson/LongLive-H3 `transformer` (LoRA merged; text encoder, tokenizer and VAEs from the base tree) | chunked autoregressive: 8 chunks × 3 evaluations (`--steps 4` for 4), shifts 12 / 3, CFG 1 | dense, K/V cache | T2VA only, 124 frames only |
 
 A checkpoint's `fastvideo_inference.json` overrides the preset's sampler and
 VSA numbers.
@@ -63,6 +64,65 @@ int8 21 GB, int4 12 GB, NVFP4 11 GB for the 50-block model), the AdaLN tables
 ~38 k rows), the FFN chunk, and the decoder's peak. When the blocks do not fit,
 they are streamed per step from pre-quantized host copies (two resident at a
 time); when the tables do not fit, they are uploaded per step.
+
+## LongLive-H3: the chunked sampler as a K/V cache
+
+LongLive-H3 (NVIDIA, `Andyson/LongLive-H3`) is a few-step chunked
+autoregressive distillation of the base DiT, shipped as a merged Diffusers
+`transformer/` tree with exactly the base manifest's 638 keys. Its sampler
+(`h3_inference/sampler.py`) splits the 37 latent frames into chunks of 5
+(the last 2) and the 207 audio latents at `ceil(i·85/3)`; chunk `c` is
+denoised in `nfe` evaluations of x0-prediction (`clean = x + σv`,
+`x' = (1 − σ')·clean + σ'·noise`, fresh noise each stage) on the sigmas
+`s·b / (1 + (s − 1)·b)`, shift 12 video / 3 audio, while the finished
+chunks sit beside it as context at clock 0.999 with input `0.999·clean +
+0.001·context noise`. Its forward runs the whole retained sequence every
+evaluation under a block mask: text attends to text, chunk `c` to text,
+chunk 0, chunks `c − 2`, `c − 1` and itself.
+
+Every attention group is a set of whole chunks and a finished chunk's
+input, clock and positions never change, so its keys and values never
+change: caching them is the release's forward, not an approximation
+(`h3_core::chunked` is the geometry, `h3_model::chunked` the sampler).
+`H3Dit::forward_pass` runs one pass of rows against a `KvCache` of slots:
+the text once, each finished chunk once more as context (at the start of
+the next chunk), then the current chunk's `nfe` evaluations, each over its
+own rows only. Slots are text, chunk 0, and a two-slot ring for `c ≥ 1`;
+chunk `c − 1`'s context pass overwrites chunk `c − 3`'s slot, which it still
+reads, so every layer gathers its keys (`box_rows` into `[heads, keys, d]`,
+no new op) before it writes its own. Dense attention and its 8-bit recipes
+(`--qk8`, `--pv8`), MXFP8 / int8 / int4 weights, `--stream-blocks` and the
+AdaLN tables (clocks 0.999 and `1 − σ` per stage) all apply; VSA does not
+(the release has none). The cache holds `2 × layers × rows × dim`
+values: about 21 GiB in bf16 at 1344×768×124 (`h3 plan` prints it); a
+pass is at most ~5.1 k rows over ~20.6 k keys, so the activations are a
+fraction of a whole-sequence forward's.
+
+The latent state stays on the host in f32 like the release, and the noise
+is drawn in its order and shapes (`[24, 37, H, W]`, `[2, 32, 207]`, their
+context twins, then one video and one audio draw per evaluation), from
+h3's generator: a seed is not the release's sample. The parity test
+replays torch's draws instead: `scripts/reference/make_longlive_h3_fixture.py`
+runs the release's own `generate_sample` (under `python3 -I`, a tiny
+random-weight Diffusers model, two import shims and a draw recorder) and
+`tests/parity_longlive_h3.rs` holds all 24 evaluations' velocities and
+the final latents at ~3e-7; widening the retained set by one chunk moves
+chunk 4 by 5e-3, so the test sees the mask. `h3 check` runs a tiny chunked
+rollout dense, streamed (exactly equal to resident), `--qk8` and `--pv8`.
+
+Measured on an RTX PRO 6000 Server Edition (`docs/runs/2026-12-08-runpod-pro6000-longlive-h3`): the bf16 rollout is 28.4 s of denoise, about 1.2 s per chunk's three evaluations, the first one of each chunk twice the others since it also writes the previous chunk at clock 0.999; MXFP8 + FP8 P·V + the fast VAE make the 5.2 s clip in 23.0 s after the prompt. The commands, with the tree on the EU volume at
+`/workspace/weights/longlive-h3/`, beside h3-base's text encoder,
+tokenizer and VAEs:
+
+```
+h3 check --backend cuda
+h3 adaln-tables --variant longlive-h3 --variant-dir /workspace/weights/longlive-h3 \
+  --model-dir /workspace/weights/h3-base --out llh3.tables
+h3 generate --variant longlive-h3 --variant-dir /workspace/weights/longlive-h3 \
+  --model-dir /workspace/weights/h3-base --tables llh3.tables --backend cuda \
+  --prompt "…" --seed 0 [--weights mxfp8] [--qk8 | --pv8] [--stream-blocks] \
+  [--fast-vae /workspace/weights/open-h3-regenerate-2k/vae_fast]
+```
 
 ## What is verified, what is not
 

@@ -68,7 +68,7 @@ use h3_model::{
     audio_vae::AudioVae,
     dit::{AdalnTables, H3Dit, LoadOptions},
     esrgan::{Esrgan, EsrganConfig},
-    pipeline::{Event, Pipeline, Prompt, Request, SamplerPlan},
+    pipeline::{Event, Pipeline, Prompt, Request},
     taeh3::TaeH3,
     vae::{Tiling, VideoVae},
 };
@@ -762,13 +762,7 @@ pub fn engine<B: Backend>(
                 keyframes,
                 references,
                 continuation,
-                sampler: match &sampler {
-                    SamplerPlan::Schedules { video, audio } => SamplerPlan::Schedules {
-                        video: video.clone(),
-                        audio: audio.clone(),
-                    },
-                    SamplerPlan::Pdd(p) => SamplerPlan::Pdd(p.clone()),
-                },
+                sampler: sampler.clone(),
                 attention: s.attn.attention(&variant),
                 dense_first_steps: s.attn.dense_first_steps,
                 ffn_chunk: s.attn.ffn_chunk.unwrap_or(usize::MAX),
