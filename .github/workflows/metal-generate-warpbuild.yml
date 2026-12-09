@@ -1,0 +1,248 @@
+# Generate a real clip on the Metal backend (WarpBuild macOS runner, weights from R2)
+#
+# !!! DO NOT DISPATCH until the blockers below are cleared. The workflow
+# fails fast in the "Blocker guard" step (before any download or build)
+# while either placeholder is still set, so a dispatch burns seconds,
+# not runner minutes. !!!
+#
+# BLOCKER 1 — no prompt embeddings anywhere (verified 2026-12-08).
+#   R2 bucket `fv-weights` has NO objects under gallery/, embeds/ or
+#   prompt/ (API list, 0 objects each). No h3 gallery file exists in
+#   ~/workspace either (the only gallery file found is lightx2v's
+#   a-red-fox-trots.safetensors, prompt_embeds [512, 4096] — wrong
+#   text_dim; h3 needs [L, 5120] from Qwen3-VL-32B). Producing one needs
+#   `h3 encode` with the 25.95 GB FP8 text encoder
+#   (weights/h3-base/text_encoder_fp8/eu-20261011/model.safetensors)
+#   on billable compute — that needs user approval and is out of scope.
+#   UNBLOCK: run `h3 encode --model-dir <h3-base> --prompt "<prompt>"
+#   --out-dir <gallery>` once, upload the resulting
+#   `<slug>.safetensors` to fv-weights under gallery/, then set the
+#   `embeds` dispatch input to its filename.
+#
+# BLOCKER 2 — no public fetch URL for fv-weights (verified 2026-12-08).
+#   The bucket has NO custom domains and its managed r2.dev domain is
+#   DISABLED (pub-65a34f15a3cb46b0baf6d36a9d67a13c.r2.dev, enabled: false).
+#   A GitHub runner cannot download unauthenticated today. Do NOT enable
+#   public access from here — that is a consequential access change
+#   needing the user's explicit approval.
+#   UNBLOCK (user approval required): enable the r2.dev domain
+#   (PUT /accounts/<id>/r2/buckets/fv-weights/domains/managed
+#   {"enabled": true}) or attach a custom domain, then set R2_BASE
+#   below to that base URL, e.g.
+#   https://pub-65a34f15a3cb46b0baf6d36a9d67a13c.r2.dev
+#   (fastwan-rs does the same via https://weights.fastwan.dev/v1).
+#
+# BLOCKER 3 — WarpBuild requires a GitHub ORGANIZATION.
+#   WarpBuild cannot be installed on a personal account
+#   (warpbuild.com/docs/ci/quick-start, updated 2026-10-21). h3-rs is
+#   under personal account zaitrarrio, so using WarpBuild requires
+#   creating an org (or moving the repo to one). This applies to ltx-rs
+#   and fastwan-rs too. Setup once the org exists: sign up at
+#   app.warpbuild.com (no card required, free credits available),
+#   install the GitHub App from inside the WarpBuild dashboard (NOT the
+#   Marketplace), grant it the repos. h3-rs is PUBLIC, so the org owner
+#   must also check "Allow public repositories" on the Default runner
+#   group (github.com/organizations/[ORG]/settings/actions/runner-groups/1);
+#   fork-PR runs against self-hosted runners need that same care —
+#   WarpBuild runners are ephemeral VMs, which mitigates the risk.
+#
+# Shape (mirrors fastwan-rs .github/workflows/metal-generate.yml):
+# workflow_dispatch, weights from public R2, generate, upload artifact,
+# `df -h` steps so a space failure is diagnosable. WarpBuild label
+# warp-macos-15-arm64-12x = 12 vCPU, 28 GB RAM, 270 GB SSD, $0.16/min.
+#
+# Disk math (270 GB SSD): trim NVFP4 DiT 11.89 GB + base VAE 10.42 GB +
+# audio VAE 0.61 GB + tokenizer ~12 MB + variant-dir files ~12 KB +
+# TAEH3 23 MB + AdaLN tables ~174 MB + build + 480p/124f y4m ~74 MB.
+# ~23 GB of downloads, ~30 GB all-in. The 25.95 GB FP8 encoder is NOT
+# downloaded: --embeds bypasses the encoder entirely.
+#
+# Code state: `h3 check --backend metal` PASSES on a real Mac — all 197
+# checks at 1e-2 (NoMac run 4, 2026-12-08; build 43.87 s). The Metal
+# backend is not a blocker. Main has moved since (PR #16 merged on top
+# of #17); re-verify `check` on the new tip before trusting a generate.
+#
+# NOTE on the VAE: the fasth3-v2-nvfp4 tree's vae/ lists only shards
+# 1–2 of 3 (index says 3), so this workflow uses the base tree's VAE
+# (3 shards, complete) as --model-dir instead. Do not swap in the
+# v2-nvfp4 VAE without confirming shard 3 exists.
+name: metal-generate-warpbuild
+
+on:
+  workflow_dispatch:
+    inputs:
+      embeds:
+        description: "Gallery filename under gallery/ in fv-weights (precomputed prompt embeddings, prompt_embeds [L, 5120])"
+        required: false
+        default: "PLACEHOLDER-no-h3-embeds-in-r2.safetensors"
+        type: string
+      frames:
+        description: "Frames to generate (480p, 17n+5, 124–362; 124 = 5.17 s)"
+        required: false
+        default: "124"
+        type: string
+
+concurrency:
+  group: metal-generate-warpbuild-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    # WarpBuild macOS runner: 12 vCPU, 28 GB RAM, 270 GB SSD, $0.16/min.
+    runs-on: warp-macos-15-arm64-12x
+    timeout-minutes: 180
+    env:
+      # BLOCKER 2 placeholder: set to the public R2 base URL once
+      # fv-weights has public access (see header). Until then the
+      # guard step below fails fast.
+      R2_BASE: https://REPLACE-ME-PUBLIC-R2-BASE
+      EMBEDS: ${{ inputs.embeds || 'PLACEHOLDER-no-h3-embeds-in-r2.safetensors' }}
+      FRAMES: ${{ inputs.frames || '124' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Blocker guard (fail fast, before any download or build)
+        run: |
+          set -euo pipefail
+          fail=0
+          case "$R2_BASE" in
+            *REPLACE-ME*) echo "BLOCKER 2: R2_BASE is still a placeholder — fv-weights has no public fetch URL (no custom domain, r2.dev disabled). See the header comment."; fail=1 ;;
+          esac
+          case "$EMBEDS" in
+            PLACEHOLDER-*) echo "BLOCKER 1: no h3 prompt embeddings exist in R2 (gallery/ is empty) — run 'h3 encode' once and upload the gallery file, then dispatch with its filename."; fail=1 ;;
+          esac
+          [ "$fail" = 0 ] || { echo "Refusing to burn runner minutes on a run that cannot fetch its weights."; exit 1; }
+
+      - name: Disk before
+        run: df -h
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # WarpBuild docs: use WarpBuilds/cache@v2 (not actions/cache@v4) on
+      # their runners. Best-effort: a miss just re-downloads below.
+      - name: Cache weights
+        uses: WarpBuilds/cache@v2
+        id: weights-cache
+        with:
+          path: |
+            weights
+            h3
+            fasth3-trim-8step
+            gallery
+          # ~23 GB (NVFP4 11.89 GB + base VAE 10.42 GB + audio VAE + tokenizer + TAEH3 + embeds).
+          key: metal-weights-v1
+
+      - name: Download weights + TAEH3 + embeds
+        run: |
+          set -euo pipefail
+          mkdir -p weights h3/vae h3/audio_vae h3/tokenizer fasth3-trim-8step gallery
+          # fetch <url> <dest> <expected-bytes>; macOS stat is `stat -f%z`.
+          fetch() {
+            if [ -f "$2" ] && [ "$(stat -f%z "$2")" = "$3" ]; then
+              echo "cached: $2 ($3 bytes)"
+            else
+              echo "downloading $2 ($3 bytes)"
+              curl -fL --retry 3 --retry-delay 5 "$1" -o "$2"
+              [ "$(stat -f%z "$2")" = "$3" ] \
+                || { echo "size mismatch for $2"; exit 1; }
+            fi
+          }
+          B="$R2_BASE"
+          # Trim NVFP4 single-file checkpoint (11.89 GB), read directly via --transformer.
+          fetch "$B/weights/fasth3-trim-8step-nvfp4/f66c13dc17391dd4da99242a407918b92bf7d5fc/diffusion_models/fastvideo_fasth3_trim_8step_nvfp4.safetensors" \
+            weights/fastvideo_fasth3_trim_8step_nvfp4.safetensors 11894623166
+          # Base tree: video VAE (3 shards, 10.42 GB), audio VAE, tokenizer, model index.
+          BASE="weights/h3-base/42ed227ee7df40d41602854ae760620d6eb651fe"
+          fetch "$B/$BASE/vae/diffusion_pytorch_model-00001-of-00003.safetensors" h3/vae/diffusion_pytorch_model-00001-of-00003.safetensors 5061033024
+          fetch "$B/$BASE/vae/diffusion_pytorch_model-00002-of-00003.safetensors" h3/vae/diffusion_pytorch_model-00002-of-00003.safetensors 4955986528
+          fetch "$B/$BASE/vae/diffusion_pytorch_model-00003-of-00003.safetensors" h3/vae/diffusion_pytorch_model-00003-of-00003.safetensors 398539336
+          fetch "$B/$BASE/vae/config.json" h3/vae/config.json 2011
+          fetch "$B/$BASE/vae/diffusion_pytorch_model.safetensors.index.json" h3/vae/diffusion_pytorch_model.safetensors.index.json 74228
+          fetch "$B/$BASE/audio_vae/diffusion_pytorch_model.safetensors" h3/audio_vae/diffusion_pytorch_model.safetensors 605429340
+          fetch "$B/$BASE/audio_vae/config.json" h3/audio_vae/config.json 2271
+          fetch "$B/$BASE/tokenizer/merges.txt" h3/tokenizer/merges.txt 1671839
+          fetch "$B/$BASE/tokenizer/tokenizer.json" h3/tokenizer/tokenizer.json 7032403
+          fetch "$B/$BASE/tokenizer/tokenizer_config.json" h3/tokenizer/tokenizer_config.json 11003
+          fetch "$B/$BASE/tokenizer/vocab.json" h3/tokenizer/vocab.json 2776833
+          fetch "$B/$BASE/model_index.json" h3/model_index.json 2936
+          # Trim variant dir: fastvideo_inference.json sets the sampler and VSA.
+          TRIM="weights/fasth3-trim-8step/9edcb6511d5ff8dd1579e8eec8afee77e098b8d8"
+          fetch "$B/$TRIM/fastvideo_inference.json" fasth3-trim-8step/fastvideo_inference.json 468
+          fetch "$B/$TRIM/model_index.json" fasth3-trim-8step/model_index.json 2608
+          fetch "$B/$TRIM/metadata.json" fasth3-trim-8step/metadata.json 6801
+          # TAEH3 preview decoder (23 MB) for --preview.
+          fetch "$B/weights/auxiliary/tae/eu-20261011/taeh3.safetensors" weights/taeh3.safetensors 22709752
+          # Precomputed prompt embeddings (BLOCKER 1 until this exists in R2).
+          curl -fL --retry 3 --retry-delay 5 "$B/gallery/$EMBEDS" -o "gallery/$EMBEDS"
+          [ -s "gallery/$EMBEDS" ] || { echo "empty embeds file"; exit 1; }
+
+      - name: Disk after download
+        run: |
+          df -h
+          du -sh weights h3 fasth3-trim-8step gallery
+
+      - name: Cargo cache
+        # If Swatinem/rust-cache fails on WarpBuild runners, swap for
+        # WarpBuilds/cache@v2 over ~/.cargo/registry + target/ instead.
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build with Metal
+        run: cargo build --release --features metal
+
+      - name: Disk after build
+        run: df -h
+
+      - name: Metal conformance check (real gate, no weights needed)
+        run: ./target/release/h3 check --backend metal
+
+      - name: AdaLN tables (174 MB; the 13 B modulation weights are then never read)
+        # --transformer points at the NVFP4 single file so the tables are
+        # read from it, not from the variant-dir's 42 GB bf16 transformer/
+        # tree (which this workflow deliberately does not download). If
+        # adaln-tables insists on variant-dir/transformer/, that tree (or
+        # a fix to honor --transformer) is needed instead.
+        run: |
+          ./target/release/h3 adaln-tables --backend metal \
+            --variant fasth3-trim \
+            --model-dir h3 --variant-dir fasth3-trim-8step \
+            --transformer weights/fastvideo_fasth3_trim_8step_nvfp4.safetensors \
+            --out trim.tables
+          ls -l trim.tables
+
+      - name: Generate (Metal)
+        run: |
+          ./target/release/h3 generate --backend metal \
+            --variant fasth3-trim \
+            --model-dir h3 --variant-dir fasth3-trim-8step \
+            --transformer weights/fastvideo_fasth3_trim_8step_nvfp4.safetensors \
+            --tables trim.tables \
+            --embeds "gallery/$EMBEDS" \
+            --tier 480p --frames "$FRAMES" \
+            --preview --tae weights/taeh3.safetensors \
+            --seed 7 --out out.y4m
+          ls -l out.y4m out.wav
+
+      - name: Convert to mp4
+        run: |
+          if command -v ffmpeg >/dev/null; then
+            ffmpeg -y -i out.y4m -i out.wav -c:v libx264 -pix_fmt yuv420p -c:a aac out.mp4
+            ls -l out.y4m out.wav out.mp4
+          else
+            echo "ffmpeg not on runner; uploading y4m + wav only"
+            ls -l out.y4m out.wav
+          fi
+
+      - name: Upload clip
+        uses: actions/upload-artifact@v4
+        with:
+          name: metal-clip-warpbuild-${{ github.run_number }}-${{ env.FRAMES }}f
+          path: |
+            out.y4m
+            out.wav
+            out.mp4
+          if-no-files-found: error
+          retention-days: 30
