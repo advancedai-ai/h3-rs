@@ -70,6 +70,8 @@ fn longlive_h3_chunked_sampler_matches_the_release() {
             pv8: false,
         },
         ffn_chunk: usize::MAX,
+        shift: 0.0,
+        memory: None,
     };
     let mut worst = 0f32;
     let mut seen = 0;

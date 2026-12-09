@@ -438,8 +438,21 @@ enum Cmd {
         #[arg(long)]
         last_image: Option<PathBuf>,
         /// Ref2VA references in order: `image:FILE`, `video:FILE.y4m[,audio=FILE.wav]`, `audio:FILE.wav`.
+        /// LongLive-H3: `image:FILE` memory pictures, cover-cropped to the canvas.
         #[arg(long = "ref")]
         refs: Vec<String>,
+        /// LongLive-H3 sink layout: the time of each memory picture on the shot's clock, in
+        /// seconds (comma-separated, one per --ref, non-decreasing, all before
+        /// --video-start-seconds). Without it the pictures sit at ticks 0, 1, … (ref2va layout).
+        #[arg(long, value_delimiter = ',', num_args = 1..)]
+        ref_seconds: Option<Vec<f64>>,
+        /// LongLive-H3 sink layout: where the generated shot starts, in seconds (after a cut).
+        #[arg(long)]
+        video_start_seconds: Option<f64>,
+        /// LongLive-H3: one foreground mask (png / jpg) per --ref, in order, `-` for none; a
+        /// 32-pixel token of the picture is kept when ≥ 10 % of its mask is foreground.
+        #[arg(long = "ref-mask")]
+        ref_masks: Vec<String>,
         /// Ref2VA continuation clip: `FILE.y4m[,audio=FILE.wav]` (5 / 22 / 39 frames at the canvas).
         #[arg(long = "continue")]
         continuation: Option<String>,
@@ -694,8 +707,10 @@ impl ModelArgs {
                 variant.tasks
             );
         }
-        // Ref2VA on the base and on Pika uses `transformer_ref`.
-        let tdir = if task == Task::Ref2va && variant.transformer_dir == "transformer" {
+        // Ref2VA on the base and on Pika uses `transformer_ref`; LongLive-H3's
+        // memory pictures run through its one DiT.
+        let chunked = matches!(variant.sampler, Sampler::Chunked { .. });
+        let tdir = if task == Task::Ref2va && variant.transformer_dir == "transformer" && !chunked {
             "transformer_ref".to_string()
         } else {
             variant.transformer_dir.clone()
@@ -885,12 +900,20 @@ fn main() -> Result<()> {
                     &variant.config,
                     &geo,
                     text_tokens,
+                    0,
+                    act as usize,
+                );
+                let per_picture = h3_model::dit::kv_cache_bytes(
+                    &variant.config,
+                    geo.rows_per_frame,
                     act as usize,
                 );
                 println!(
-                    "chunked sampler: K/V cache {:.1} GiB more (text, chunk 0 and two ring slots, {} layers); passes of at most {} rows over {} keys",
+                    "chunked sampler: K/V cache {:.1} GiB more (text, chunk 0 and two ring slots, {} layers; + {:.2} GiB per memory picture of {} rows); passes of at most {} rows over {} keys",
                     kv as f64 / (1u64 << 30) as f64,
                     variant.config.layers,
+                    per_picture as f64 / (1u64 << 30) as f64,
+                    geo.rows_per_frame,
                     geo.max_rows(),
                     geo.max_keys(text_tokens)
                 );
@@ -1155,6 +1178,9 @@ fn main() -> Result<()> {
             first_image,
             last_image,
             refs,
+            ref_seconds,
+            video_start_seconds,
+            ref_masks,
             continuation,
             seed,
             preview,
@@ -1170,6 +1196,11 @@ fn main() -> Result<()> {
                 out_size,
                 upscale: upscale.map(|p| (p, upscale_factor)),
             };
+            let memory = MemoryArgs {
+                ref_seconds,
+                video_start_seconds,
+                ref_masks,
+            };
             with_backend!(backend, |be| generate(
                 &be,
                 &r,
@@ -1181,6 +1212,7 @@ fn main() -> Result<()> {
                 first_image,
                 last_image,
                 &refs,
+                &memory,
                 continuation,
                 seed,
                 preview,
@@ -1286,11 +1318,15 @@ fn main() -> Result<()> {
             } else {
                 Some(model.resolve()?)
             };
+            // The synthetic engine runs the named variant's sampler on the
+            // tiny model (`--variant longlive-h3` for the chunked one).
+            let synthetic_variant = Variant::by_name(&model.variant)?;
             let settings = serve::Settings {
                 addr,
                 model: resolved,
                 gallery,
                 synthetic,
+                synthetic_variant,
                 max_pixels,
                 max_frames,
                 allow_origin,
@@ -1587,6 +1623,14 @@ impl Finish {
     }
 }
 
+/// `generate`'s LongLive-H3 memory-picture arguments.
+struct MemoryArgs {
+    ref_seconds: Option<Vec<f64>>,
+    video_start_seconds: Option<f64>,
+    ref_masks: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn generate<B: Backend>(
     be: &B,
     r: &Resolved,
@@ -1598,6 +1642,7 @@ fn generate<B: Backend>(
     first_image: Option<PathBuf>,
     last_image: Option<PathBuf>,
     refs: &[String],
+    memory: &MemoryArgs,
     continuation: Option<String>,
     seed: u64,
     preview: bool,
@@ -1748,10 +1793,26 @@ fn generate<B: Backend>(
                 .transpose()?,
         ));
     }
-    let ref_short_edge = if pika {
-        packing::pika::tier("768p")?.reference_short_edge
+    for m in &memory.ref_masks {
+        inputs.ref_masks.push(if m == "-" {
+            None
+        } else {
+            Some(media::read_image(Path::new(m))?)
+        });
+    }
+    inputs.ref_seconds = memory.ref_seconds.clone();
+    inputs.video_start_seconds = memory.video_start_seconds;
+    let chunked = matches!(r.variant.sampler, Sampler::Chunked { .. });
+    let sizing = if chunked {
+        inputs::Sizing::Memory
     } else {
-        packing::REFERENCE_IMAGE_SHORT_EDGE
+        inputs::Sizing::Release {
+            ref_short_edge: if pika {
+                packing::pika::tier("768p")?.reference_short_edge
+            } else {
+                packing::REFERENCE_IMAGE_SHORT_EDGE
+            },
+        }
     };
     let inputs::Prepared {
         keyframes,
@@ -1759,7 +1820,8 @@ fn generate<B: Backend>(
         references,
         presented,
         continuation: cont,
-    } = inputs::prepare(inputs, g, pika, inputs::Sizing::Release { ref_short_edge })?;
+        memory: memory_req,
+    } = inputs::prepare(inputs, g, pika, sizing)?;
     be.profile_reset();
     let tp = std::time::Instant::now();
     let prompt_rows: Prompt = match (&prompt, &embeds) {
@@ -1791,6 +1853,7 @@ fn generate<B: Backend>(
         keyframes,
         references,
         continuation: cont,
+        memory: memory_req,
         sampler: sampler_plan(&r.variant)?,
         attention: attn.attention(&r.variant),
         dense_first_steps: attn.dense_first_steps,

@@ -449,6 +449,56 @@ State and invariants only; the reasoning is in `docs/design.md`.
   mxfp8 --pv8 --fast-vae` 20.1 + 2.5 s (23.0 s after the prompt, 50 GB),
   `--stream-blocks` 31.3 s at 31 GB and byte-identical to resident;
   every recipe clean with audio, the 8-bit ones other samples (14–18 dB).
+- LongLive-H3 memory pictures (Agentic LongLive's `longlive_h3` worker,
+  NVlabs/LongLive 9fc80b2 `core.py` / `worker.py`, read, never imported):
+  the chunked sampler takes images as `Reference::Image` with
+  `Request.memory` (`MemoryRequest { ref_seconds, video_start_seconds,
+  keep }`), so `longlive-h3` lists `Task::Ref2va` on the one transformer
+  (no `transformer_ref`, no vision tower). Each picture is cover-resized
+  (bicubic) and centre-cropped to the canvas, VAE-encoded as a keyframe
+  with its own `Rng` seed (`PICTURE_VAE_SEED` 20261020; the release draws
+  the posterior through torch's generator, so no seed parity there) into
+  one latent frame; after the text pass one memory pass writes
+  `KvCache` slot 1 (`[text | memory | chunk 0 | ring]`, `slot_caps`,
+  `cache_bytes(cfg, g, text, memory, bytes)`, `h3 plan` prints the cost
+  per picture): rows `patchify(0.999·lat + 0.001·eps)` with `eps` from
+  `Noise::memory_draw` (`Rng::new(MEMORY_NOISE_SEED = 20261019)` on the
+  seeded path, the next draw in order under `Replay`), clock 0.999, the
+  video tag, positions `text + offset_j` on frame 0's spatial grid
+  (`ChunkGeometry::positions_with(shift, offsets)`; `positions` is the
+  old call), reading text only; every chunk then reads text, memory and
+  its retained chunks. The video's and audio's times move by `shift`.
+  Layouts (`h3_core::chunked::memory_layout`, the worker's rules and
+  errors, 40 ticks per second): **sink** `offsets = 40·ref_seconds`
+  (non-decreasing, one per picture, the last below `shift =
+  40·video_start_seconds`), **ref2va** (pictures, no times: offsets
+  `0, 1, …`, shift `n`), **shift** (no pictures, `video_start_seconds >
+  0`), **t2va**. Keep masks (`token_keep`, `memory_keep`; CLI
+  `mask_keep`): the mask as PIL `L` (`Image::to_gray`), bilinear
+  cover-resize + centre crop to the canvas (`cover_canvas`), a token kept
+  when its 32×32 cell's mean ≥ 0.1; a picture without a mask, or whose
+  mask keeps nothing, keeps every token; all pictures dropped is an
+  error. Any `17k + 5 ≥ 124` frames (`shot_frames`); keyframes, a
+  continuation, video / audio references and VSA are refused; the memory
+  fields on another sampler are an error. Held to the worker's own
+  `core.py` run (`make_longlive_h3_memory_fixture.py`: two pictures,
+  sink offsets `[0, 10]`, shift 80, a keep mask dropping 2 of 12 rows;
+  `parity_longlive_h3_memory.rs`: every evaluation and the final latents
+  ≤ 5e-7, and without the mask or the shift 3.5e-3 off); `h3 check` has
+  `chunked sampler tiny memory pictures (sink layout, keep mask)` (CPU and
+  lavapipe; not yet run on CUDA / real weights). CLI: `h3 generate --ref
+  IMG… --ref-seconds 0,0.25 --video-start-seconds 2 [--ref-mask FILE|-]…`;
+  `h3 serve` takes `ref_seconds: [s]`, `video_start_seconds: s`,
+  `ref_masks: [null | {b64, mime}]` (400 with the layout error), reports
+  the layout in the job's `memory_layout`, `/api/info` `memory` (`sink`,
+  `ticks_per_second`, `shot_frames`, the defaults `[0, 0.25, 0.5]` / 2.0,
+  `token_cell`, `max_pictures`; `null` elsewhere), `running` (the job
+  being made) and `variant` / `width` / `height` / `frames` defaults, the
+  synthetic engine included; `--synthetic --variant longlive-h3` runs the
+  tiny chunked sampler (`synthetic_longlive_engine_takes_memory_pictures`),
+  and a chunked engine computes its AdaLN tables once at start when no
+  `--tables` is given (fixed clocks). FastH3-Omni's sink layout is not
+  ported.
 - Draft tier: `--variant draft` is `h3-plug4` (LongLive-Plug's 4-step
   distillation), `--tier 480p | 768p` sets any variant's canvas (832×480 /
   1344×768 at 16:9). A draft is refined with `h3 regen2k --draft`, which

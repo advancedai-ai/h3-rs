@@ -15,6 +15,8 @@ pub struct Image {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
+    /// Triangle, support 1 (PIL `BILINEAR`).
+    Bilinear,
     /// Keys cubic, `a = −0.5` (PIL `BICUBIC`).
     Bicubic,
     /// `sinc(x)·sinc(x/3)`, support 3 (PIL `LANCZOS`).
@@ -23,6 +25,7 @@ pub enum Filter {
 
 fn kernel(f: Filter, x: f32) -> f32 {
     match f {
+        Filter::Bilinear => (1.0 - x.abs()).max(0.0),
         Filter::Bicubic => {
             let a = -0.5f32;
             let x = x.abs();
@@ -54,6 +57,7 @@ fn kernel(f: Filter, x: f32) -> f32 {
 
 fn support(f: Filter) -> f32 {
     match f {
+        Filter::Bilinear => 1.0,
         Filter::Bicubic => 2.0,
         Filter::Lanczos => 3.0,
     }
@@ -140,19 +144,43 @@ impl Image {
     /// `prepare_keyframe_image`: stretch to the canvas, or cover-scale and
     /// centre-crop (Lanczos).
     pub fn fit_canvas(&self, width: usize, height: usize, stretch: bool) -> Image {
+        if stretch && (self.width, self.height) != (width, height) {
+            return self.resize(width, height, Filter::Lanczos);
+        }
+        self.cover_canvas(width, height, Filter::Lanczos)
+    }
+
+    /// Cover-scale (`max(width / w, height / h)`, each edge rounded and at
+    /// least the canvas) with `f`, then centre-crop to `width × height`:
+    /// `prepare_keyframe_image`'s rule and Agentic LongLive's `cover_resize`
+    /// (bicubic) / mask rule (bilinear).
+    pub fn cover_canvas(&self, width: usize, height: usize, f: Filter) -> Image {
         if (self.width, self.height) == (width, height) {
             return self.clone();
-        }
-        if stretch {
-            return self.resize(width, height, Filter::Lanczos);
         }
         let scale = (width as f64 / self.width as f64).max(height as f64 / self.height as f64);
         let rw = width.max((self.width as f64 * scale).round() as usize);
         let rh = height.max((self.height as f64 * scale).round() as usize);
         let left = (rw - width) / 2;
         let top = (rh - height) / 2;
-        self.resize(rw, rh, Filter::Lanczos)
-            .crop(left, top, width, height)
+        self.resize(rw, rh, f).crop(left, top, width, height)
+    }
+
+    /// PIL's `convert("L")` (ITU-R 601-2 luma, `(19595 R + 38470 G + 7471 B +
+    /// 2¹⁵) >> 16`), replicated into the three channels so the image resizes
+    /// like any other.
+    pub fn to_gray(&self) -> Image {
+        let mut rgb = Vec::with_capacity(self.rgb.len());
+        for px in self.rgb.chunks_exact(3) {
+            let l = ((19595 * px[0] as u32 + 38470 * px[1] as u32 + 7471 * px[2] as u32 + 0x8000)
+                >> 16) as u8;
+            rgb.extend_from_slice(&[l, l, l]);
+        }
+        Image {
+            width: self.width,
+            height: self.height,
+            rgb,
+        }
     }
 
     /// `[3, 1, H, W]` in `[0, 1]`.

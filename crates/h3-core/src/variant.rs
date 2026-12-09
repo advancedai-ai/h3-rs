@@ -105,7 +105,8 @@ pub struct Variant {
 
 const BASE: &str = "MiniMaxAI/MiniMax-H3";
 
-/// LongLive-H3's chunks at its one released length (124 frames).
+/// LongLive-H3's chunks at its released length (124 frames; `forwards()`
+/// counts a run of that length, a longer shot has `(frames − 5) / 17 + 1`).
 pub const LONGLIVE_H3_CHUNKS: usize = 8;
 
 /// LongLive-Plug's few-step adapter as `scripts/reference/convert_longlive_plug.py`
@@ -352,7 +353,7 @@ impl Variant {
             Variant {
                 name: "longlive-h3".into(),
                 repo: "Andyson/LongLive-H3".into(),
-                summary: "LongLive-H3: a chunked autoregressive distillation of the base (LoRA merged into a diffusers transformer/), T2VA at 1344×768, 124 frames: 8 chunks of 5 latent frames × 3 x0-and-renoise evaluations shifted 12 / 3, each chunk attending to the text, chunk 0, the two chunks before it and itself (K/V-cached), dense attention, CFG 1; text encoder and VAEs from the base tree".into(),
+                summary: "LongLive-H3: a chunked autoregressive distillation of the base (LoRA merged into a diffusers transformer/), T2VA at 1344×768, 17k + 5 frames from 124 (8 chunks) up: chunks of 5 latent frames × 3 x0-and-renoise evaluations shifted 12 / 3, each chunk attending to the text, the memory pictures, chunk 0, the two chunks before it and itself (K/V-cached), dense attention, CFG 1; Ref2VA = Agentic LongLive's memory pictures (reference images pinned after the text in the sink layout, the same transformer); text encoder and VAEs from the base tree".into(),
                 transformer_dir: "transformer".into(),
                 base_repo: BASE.into(),
                 config: H3Config::h3(),
@@ -360,7 +361,7 @@ impl Variant {
                 shifts: Shifts::H3,
                 vsa: None,
                 adapters: vec![],
-                tasks: vec![Task::T2va],
+                tasks: vec![Task::T2va, Task::Ref2va],
                 nvfp4: false,
                 pika_buckets: false,
                 reference_regions: false,
