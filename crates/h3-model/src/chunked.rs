@@ -9,9 +9,18 @@
 //! 0.999, input `0.999 · clean + 0.001 · context noise`) and leaves its keys
 //! and values in a slot, and each evaluation runs the current chunk's rows
 //! alone against the slots it reads ([`H3Dit::forward_pass`]). Slots: text,
-//! chunk 0, and a two-slot ring for the rest (chunk `c ≥ 1` in `2 + c mod
-//! 2`: chunk `c − 1`'s context pass overwrites chunk `c − 3`, which that pass
-//! still reads, layer by layer after the gather).
+//! memory pictures, chunk 0, and a two-slot ring for the rest (chunk `c ≥ 1`
+//! in `3 + c mod 2`: chunk `c − 1`'s context pass overwrites chunk `c − 3`,
+//! which that pass still reads, layer by layer after the gather).
+//!
+//! Memory pictures (Agentic LongLive's G / M images, [`MemoryInput`]) are the
+//! worker's `core.generate`: right after the text pass their normalised
+//! latents, noised to the context clock with the memory generator's own
+//! draw (`0.999 · lat + 0.001 · ε`, [`Noise::memory_draw`]), are patchified,
+//! filtered by the keep mask (dropped rows and their positions never enter
+//! the cache), projected by `proj_in` and run as one video-only pass that
+//! reads the text and writes the memory slot; every later pass reads
+//! `[text | memory | chunk 0 | ring | own rows]`.
 //!
 //! The latent state stays on the host in f32 as in the release (`clean = x +
 //! σ·v`, `x' = (1 − σ')·clean + σ'·noise`, x0-prediction with fresh noise),
@@ -28,7 +37,7 @@ use crate::{
 use h3_core::{
     Error, Result,
     backend::{Backend, Rope},
-    chunked::{CONTEXT_CLOCK, ChunkGeometry, chunk_sigmas},
+    chunked::{CONTEXT_CLOCK, ChunkGeometry, MEMORY_NOISE_SEED, chunk_sigmas},
     packing::{AUDIO_CHANNELS, AUDIO_TAG, TEXT_TAG, VIDEO_TAG},
     rng::Rng,
     rope::h3_rope,
@@ -69,13 +78,21 @@ impl ChunkPlan {
 
 /// Where the sampler's noise comes from.
 pub trait Noise {
-    /// `shape.iter().product()` standard-normal values.
+    /// `shape.iter().product()` standard-normal values of the run's generator.
     fn draw(&mut self, shape: &[usize]) -> Result<Vec<f32>>;
+    /// The memory pictures' context noise `[c_in, pictures, lh, lw]`: the
+    /// release draws it from its own generator (seed [`MEMORY_NOISE_SEED`]),
+    /// once, after the text pass and before the clip's four draws, so the
+    /// run's generator is untouched by it.
+    fn memory_draw(&mut self, shape: &[usize]) -> Result<Vec<f32>>;
 }
 
 impl Noise for Rng {
     fn draw(&mut self, shape: &[usize]) -> Result<Vec<f32>> {
         Ok(self.normal(shape.iter().product()))
+    }
+    fn memory_draw(&mut self, shape: &[usize]) -> Result<Vec<f32>> {
+        Ok(Rng::new(MEMORY_NOISE_SEED).normal(shape.iter().product()))
     }
 }
 
@@ -97,6 +114,21 @@ impl Noise for Replay {
         }
         Ok(v)
     }
+    /// A recording holds torch's draws in order: the memory generator's draw
+    /// comes where it happened, after the text pass.
+    fn memory_draw(&mut self, shape: &[usize]) -> Result<Vec<f32>> {
+        self.draw(shape)
+    }
+}
+
+/// Memory pictures of a run: `latents` `[c_in, count, lh, lw]` normalised
+/// picture latents at the canvas (each picture one latent frame), picture
+/// `j` at `text + offsets[j]` rotary ticks, and `keep` one bool per memory
+/// row (`count · rows_per_frame`, picture-major) or every row.
+pub struct MemoryInput<'a> {
+    pub latents: &'a Volume,
+    pub offsets: &'a [f64],
+    pub keep: Option<&'a [bool]>,
 }
 
 /// One evaluation of the current chunk.
@@ -122,6 +154,10 @@ pub struct ChunkRun<'a> {
     pub plan: &'a ChunkPlan,
     pub attention: Attention,
     pub ffn_chunk: usize,
+    /// Start of the generated media after the text, in rotary ticks (0 for
+    /// the release's T2VA; the sink layout's `40 · video_start_seconds`).
+    pub shift: f64,
+    pub memory: Option<MemoryInput<'a>>,
 }
 
 /// The sampled clip: video rows `[T·S, video_patch_dim]` (frame-major) and
@@ -132,26 +168,29 @@ pub struct ChunkOutput {
 }
 
 /// Bytes of the K/V cache a run keeps on a device storing `value_bytes`
-/// per activation (2 on CUDA, 4 on WebGPU / the CPU).
+/// per activation (2 on CUDA, 4 on WebGPU / the CPU), with `memory` rows
+/// of memory pictures (`pictures · rows_per_frame` without a keep mask).
 pub fn cache_bytes(
     cfg: &h3_core::H3Config,
     g: &ChunkGeometry,
     text: usize,
+    memory: usize,
     value_bytes: usize,
 ) -> usize {
-    crate::dit::kv_cache_bytes(cfg, slot_caps(g, text).iter().sum(), value_bytes)
+    crate::dit::kv_cache_bytes(cfg, slot_caps(g, text, memory).iter().sum(), value_bytes)
 }
 
 const TEXT_SLOT: usize = 0;
+const MEMORY_SLOT: usize = 1;
 
 fn slot_of(chunk: usize) -> usize {
-    if chunk == 0 { 1 } else { 2 + chunk % 2 }
+    if chunk == 0 { 2 } else { 3 + chunk % 2 }
 }
 
-/// Rows of the text slot, chunk 0's and the two ring slots (only chunks
-/// that later serve as context are cached: never the last).
-fn slot_caps(g: &ChunkGeometry, text: usize) -> [usize; 4] {
-    let mut caps = [text, 0, 0, 0];
+/// Rows of the text slot, the memory slot, chunk 0's and the two ring slots
+/// (only chunks that later serve as context are cached: never the last).
+fn slot_caps(g: &ChunkGeometry, text: usize, memory: usize) -> [usize; 5] {
+    let mut caps = [text, memory, 0, 0, 0];
     for c in 0..g.chunks() - 1 {
         let s = slot_of(c);
         caps[s] = caps[s].max(g.rows(c));
@@ -233,16 +272,46 @@ impl<B: Backend> H3Dit<B> {
         let video_noise_of = |native: Vec<f32>, frames: usize| -> Vec<f32> {
             patch_rows_of(&Volume::from_data(c_in, frames, lh, lw, native), cfg.patch)
         };
-        // The release's four whole-clip draws.
-        let video_noise = video_noise_of(noise.draw(&[c_in, lt, lh, lw])?, lt);
-        let audio_noise =
-            audio_rows_of(&noise.draw(&[AUDIO_CHANNELS, ap, na_total])?, ap, na_total);
-        let video_ctx_noise = video_noise_of(noise.draw(&[c_in, lt, lh, lw])?, lt);
-        let audio_ctx_noise =
-            audio_rows_of(&noise.draw(&[AUDIO_CHANNELS, ap, na_total])?, ap, na_total);
+        // Memory pictures: one latent frame each at the canvas, and the rows
+        // their keep mask leaves.
+        let n_mem = run.memory.as_ref().map_or(0, |m| m.latents.t);
+        let mem_offsets: &[f64] = run.memory.as_ref().map_or(&[], |m| m.offsets);
+        if let Some(m) = &run.memory {
+            let z = m.latents;
+            if (z.c, z.h, z.w) != (c_in, lh, lw) || z.t == 0 {
+                return Err(Error::Geometry(format!(
+                    "memory pictures are [{}, {}, {}, {}] latents; the run needs [{c_in}, n ≥ 1, {lh}, {lw}]",
+                    z.c, z.t, z.h, z.w
+                )));
+            }
+            if m.offsets.len() != n_mem {
+                return Err(Error::Config(format!(
+                    "{} memory pictures, {} offsets",
+                    n_mem,
+                    m.offsets.len()
+                )));
+            }
+            if let Some(k) = m.keep
+                && k.len() != n_mem * s
+            {
+                return Err(Error::Geometry(format!(
+                    "the memory keep mask has {} entries, the pictures {} rows",
+                    k.len(),
+                    n_mem * s
+                )));
+            }
+        }
+        let mem_keep: Option<&[bool]> = run.memory.as_ref().and_then(|m| m.keep);
+        let mem_rows = mem_keep.map_or(n_mem * s, |k| k.iter().filter(|b| **b).count());
+        if n_mem > 0 && mem_rows == 0 {
+            return Err(Error::Config(
+                "the memory keep mask drops every picture row".into(),
+            ));
+        }
 
-        // Rotary tables of the text and of every chunk's rows.
-        let (text_pos, chunk_pos) = g.positions(text_rows, lh, lw, cfg.patch)?;
+        // Rotary tables of the text, the memory rows and every chunk's rows.
+        let (text_pos, mem_pos, chunk_pos) =
+            g.positions_with(text_rows, lh, lw, cfg.patch, run.shift, mem_offsets)?;
         let upload_rope = |pos: &[[f64; 3]]| {
             let r = h3_rope(pos, cfg.rope_freq_dim, cfg.rope_theta);
             (be.upload_table(&r.cos), be.upload_table(&r.sin))
@@ -258,12 +327,12 @@ impl<B: Backend> H3Dit<B> {
             }
         }
 
-        let caps = slot_caps(g, text_rows);
+        let caps = slot_caps(g, text_rows, mem_rows);
         let mut cache = KvCache::new(be, cfg, &caps);
         let ws: Workspace<B> = self.workspace_rows(
             be,
-            text_rows.max(g.max_rows()),
-            g.max_keys(text_rows),
+            text_rows.max(g.max_rows()).max(mem_rows),
+            g.max_keys(text_rows + mem_rows),
             run.ffn_chunk,
             run.attention,
         )?;
@@ -299,8 +368,66 @@ impl<B: Backend> H3Dit<B> {
                 None,
             );
         }
+        // The pictures, once: a video-only pass at the context clock that
+        // reads the text and fills the memory slot.
+        if let Some(m) = &run.memory {
+            let cl = CONTEXT_CLOCK;
+            let one_minus = 1.0 - cl;
+            let eps = noise.memory_draw(&[c_in, n_mem, lh, lw])?;
+            let mixed: Vec<f32> = m
+                .latents
+                .data
+                .iter()
+                .zip(&eps)
+                .map(|(x, e)| cl * x + one_minus * e)
+                .collect();
+            let all = patch_rows_of(&Volume::from_data(c_in, n_mem, lh, lw, mixed), cfg.patch);
+            let (rows, pos): (Vec<f32>, Vec<[f64; 3]>) = match mem_keep {
+                None => (all, mem_pos),
+                Some(k) => {
+                    let mut rows = Vec::with_capacity(mem_rows * vp);
+                    let mut pos = Vec::with_capacity(mem_rows);
+                    for (i, &keep) in k.iter().enumerate() {
+                        if keep {
+                            rows.extend_from_slice(&all[i * vp..(i + 1) * vp]);
+                            pos.push(mem_pos[i]);
+                        }
+                    }
+                    (rows, pos)
+                }
+            };
+            let mem_rope = upload_rope(&pos);
+            let mods =
+                self.pass_mods(be, tables, &vec![cl; mem_rows], &vec![VIDEO_TAG; mem_rows])?;
+            let (gv, ga) = (be.upload(&rows), be.alloc(1));
+            self.forward_pass(
+                be,
+                &ws,
+                PassInput::Media {
+                    audio: &ga,
+                    audio_rows: 0,
+                    video: &gv,
+                    video_rows: mem_rows,
+                },
+                rope(&mem_rope, rot),
+                &mods,
+                &mut cache,
+                &[TEXT_SLOT],
+                Some(MEMORY_SLOT),
+                None,
+            );
+        }
+        // The release's four whole-clip draws.
+        let video_noise = video_noise_of(noise.draw(&[c_in, lt, lh, lw])?, lt);
+        let audio_noise =
+            audio_rows_of(&noise.draw(&[AUDIO_CHANNELS, ap, na_total])?, ap, na_total);
+        let video_ctx_noise = video_noise_of(noise.draw(&[c_in, lt, lh, lw])?, lt);
+        let audio_ctx_noise =
+            audio_rows_of(&noise.draw(&[AUDIO_CHANNELS, ap, na_total])?, ap, na_total);
+
         let reads = |c: usize| -> Vec<usize> {
             std::iter::once(TEXT_SLOT)
+                .chain((mem_rows > 0).then_some(MEMORY_SLOT))
                 .chain(ChunkGeometry::retained(c).into_iter().map(slot_of))
                 .collect()
         };
@@ -438,7 +565,7 @@ mod tests {
         // overwritten before that pass (the overwrite inside chunk c − 1's
         // own context pass reads c − 3 first, layer by layer).
         let g = ChunkGeometry::new(37, 207, 6).unwrap();
-        let mut holder = [None::<usize>; 4];
+        let mut holder = [None::<usize>; 5];
         for b in 0..g.chunks() {
             if b > 0 {
                 let p = b - 1;
@@ -451,13 +578,15 @@ mod tests {
                 assert_eq!(holder[slot_of(q)], Some(q), "chunk {b} reads {q}");
             }
         }
-        let caps = slot_caps(&g, 9);
+        let caps = slot_caps(&g, 9, 12);
         assert_eq!(caps[0], 9);
-        assert_eq!(caps[1], g.rows(0));
+        assert_eq!(caps[1], 12);
+        assert_eq!(caps[2], g.rows(0));
         assert_eq!(
-            caps[2].max(caps[3]),
+            caps[3].max(caps[4]),
             (1..7).map(|c| g.rows(c)).max().unwrap()
         );
+        assert_eq!(slot_caps(&g, 9, 0)[1], 0);
     }
 
     #[test]

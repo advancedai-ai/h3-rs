@@ -2184,6 +2184,62 @@ fn chunked_forward<B: Backend>(be: &B, attention: Attention, stream: bool) -> Ve
         plan: &plan,
         attention,
         ffn_chunk: 7,
+        shift: 0.0,
+        memory: None,
+    };
+    let mut out = Vec::new();
+    let mut noise = Rng::new(9);
+    let fin = dit
+        .sample_chunked(be, &tables, &text, text_rows, &run, &mut noise, &mut |e| {
+            out.extend_from_slice(e.video);
+            out.extend_from_slice(e.audio);
+        })
+        .unwrap();
+    out.extend(fin.video);
+    out.extend(fin.audio);
+    out
+}
+
+/// [`chunked_forward`] with two memory pictures in the sink layout (ticks 0
+/// and 10, the media shifted 80), picture 0's keep mask dropping two of its
+/// six rows: the memory slot, the shifted positions and the filtered rows.
+fn chunked_memory_forward<B: Backend>(be: &B, attention: Attention) -> Vec<f32> {
+    use crate::chunked::{ChunkPlan, ChunkRun, MemoryInput};
+    use h3_core::chunked::ChunkGeometry;
+    let cfg = H3Config::tiny_vsa();
+    let src = Synthetic { seed: 11 };
+    let dit = H3Dit::load(be, cfg.clone(), &src, &LoadOptions::default(), &[]).unwrap();
+    let g = ChunkGeometry::new(22, packing::audio_latents(73), 6).unwrap();
+    let plan = ChunkPlan::new(2, h3_core::schedule::Shifts::H3).unwrap();
+    let mut rng = Rng::new(5);
+    let text_rows = 6;
+    let text = dit.refine_text(be, &rng.normal(text_rows * cfg.text_dim));
+    let tables = dit
+        .adaln_tables(be, &src, &[], &plan.clocks(), None)
+        .unwrap();
+    let latents = Volume::from_data(
+        cfg.in_channels,
+        2,
+        4,
+        6,
+        rng.normal(cfg.in_channels * 2 * 24),
+    );
+    let keep = [
+        true, false, true, true, false, true, // picture 0
+        true, true, true, true, true, true, // picture 1
+    ];
+    let run = ChunkRun {
+        geometry: &g,
+        latent_hw: (4, 6),
+        plan: &plan,
+        attention,
+        ffn_chunk: 7,
+        shift: 80.0,
+        memory: Some(MemoryInput {
+            latents: &latents,
+            offsets: &[0.0, 10.0],
+            keep: Some(&keep),
+        }),
     };
     let mut out = Vec::new();
     let mut noise = Rng::new(9);
@@ -2209,6 +2265,11 @@ fn chunked_check<B: Backend>(p: &mut Pair<'_, B>) {
         "chunked sampler tiny (LongLive-H3)",
         got.clone(),
         want.clone(),
+    );
+    p.record(
+        "chunked sampler tiny memory pictures (sink layout, keep mask)",
+        chunked_memory_forward(p.be, dense),
+        chunked_memory_forward(&Cpu, dense),
     );
     let streamed = chunked_forward(p.be, dense, true);
     p.record("chunked sampler tiny streamed", streamed.clone(), want);

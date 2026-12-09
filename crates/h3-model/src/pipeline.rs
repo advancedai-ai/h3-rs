@@ -6,7 +6,7 @@
 
 use crate::{
     audio_vae::{AudioLatents, AudioVae},
-    chunked::{ChunkPlan, ChunkRun},
+    chunked::{ChunkPlan, ChunkRun, MemoryInput},
     dit::{Attention, H3Dit, OutputHeads, StepMods, Workspace},
     taeh3::TaeH3,
     vae::{Posterior, Tiling, VideoVae, Volume},
@@ -26,6 +26,28 @@ use std::time::Instant;
 /// The reference's fixed seed for the VAE posterior sample of keyframes and
 /// references (`MINIMAX_H3_KEYFRAME_ENCODE_SEED`).
 pub const KEYFRAME_ENCODE_SEED: u64 = 42;
+
+/// How the chunked sampler (LongLive-H3) places a request's reference
+/// images as Agentic LongLive's memory pictures
+/// ([`h3_core::chunked::memory_layout`]). Empty for every other sampler.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MemoryRequest {
+    /// Sink layout: the time of each picture on the shot's clock (seconds).
+    /// `None` / empty with pictures: the ref2va layout.
+    pub ref_seconds: Option<Vec<f64>>,
+    /// Sink layout: where the generated shot starts (seconds, after a cut).
+    pub video_start_seconds: Option<f64>,
+    /// One keep grid per picture (row-major over the canvas's token grid,
+    /// `(height / 32) · (width / 32)` bools; `h3_core::chunked::token_keep`)
+    /// or `None` for the whole picture; may be shorter than the pictures.
+    pub keep: Vec<Option<Vec<bool>>>,
+}
+
+impl MemoryRequest {
+    pub fn is_empty(&self) -> bool {
+        self.ref_seconds.is_none() && self.video_start_seconds.is_none() && self.keep.is_empty()
+    }
+}
 
 /// One prepared reference (Ref2VA): pixels already resized / trimmed by the
 /// caller (h3-text's presentation builder does the geometry).
@@ -87,9 +109,12 @@ pub struct Request {
     pub seed: u64,
     /// FL2VA keyframes, in anchor order; `[3, 1, H, W]` at the canvas size.
     pub keyframes: Vec<(Anchor, Volume)>,
-    /// Ref2VA references, in presentation order.
+    /// Ref2VA references, in presentation order (the chunked sampler's
+    /// memory pictures, cover-cropped to the canvas).
     pub references: Vec<Reference>,
     pub continuation: Option<Continuation>,
+    /// The chunked sampler's memory layout.
+    pub memory: MemoryRequest,
     pub sampler: SamplerPlan,
     pub attention: Attention,
     /// Steps run dense before VSA kicks in (`vsa_dense_first_n_steps`).
@@ -201,6 +226,19 @@ impl<B: Backend> Pipeline<B> {
         keyframe: bool,
         tiling: Option<Tiling>,
     ) -> Result<Volume> {
+        self.encode_visual_seeded(be, pixels, keyframe, tiling, KEYFRAME_ENCODE_SEED)
+    }
+
+    /// [`Pipeline::encode_visual`] with the posterior sampled under `seed`
+    /// (diffusers' `encode_vae_condition(vae, pixels, mean, std, seed)`).
+    fn encode_visual_seeded(
+        &self,
+        be: &B,
+        pixels: &Volume,
+        keyframe: bool,
+        tiling: Option<Tiling>,
+        seed: u64,
+    ) -> Result<Volume> {
         let vae = self
             .vae
             .as_ref()
@@ -210,7 +248,7 @@ impl<B: Backend> Pipeline<B> {
         } else {
             vae.encode_pixels(be, pixels, tiling)?
         };
-        let mut rng = Rng::new(KEYFRAME_ENCODE_SEED);
+        let mut rng = Rng::new(seed);
         let mut z = Posterior::from_moments(&m).sample(&mut rng);
         for v in &mut z.data {
             *v = half::f16::from_f32(*v).to_f32();
@@ -601,9 +639,51 @@ impl<B: Backend> Pipeline<B> {
         Ok((latent, audio))
     }
 
-    /// LongLive-H3: T2VA through the chunked sampler ([`crate::chunked`]),
-    /// noise from the request's seed in the release's draw order. Returns the
-    /// target latent and audio rows like [`Pipeline::denoise`].
+    /// The chunked sampler's memory pictures: every reference an image at the
+    /// canvas, VAE-encoded under the picture seed and stacked `[c, n, lh, lw]`.
+    fn memory_latents(
+        &self,
+        be: &B,
+        req: &Request,
+        (lh, lw): (usize, usize),
+    ) -> Result<Option<Volume>> {
+        if req.references.is_empty() {
+            return Ok(None);
+        }
+        let mut parts = Vec::with_capacity(req.references.len());
+        for (j, r) in req.references.iter().enumerate() {
+            let Reference::Image(px) = r else {
+                return Err(Error::Config(format!(
+                    "the chunked sampler (LongLive-H3) takes memory pictures only: reference {j} is a {}",
+                    match r {
+                        Reference::Video { .. } => "video",
+                        _ => "soundtrack",
+                    }
+                )));
+            };
+            let z = self.encode_visual_seeded(
+                be,
+                px,
+                true,
+                req.tiling,
+                h3_core::chunked::PICTURE_VAE_SEED,
+            )?;
+            if (z.t, z.h, z.w) != (1, lh, lw) {
+                return Err(Error::Geometry(format!(
+                    "memory picture {j} encodes to [{}, {}, {}] latents; it must be sized to the canvas ({lh}×{lw}, one frame)",
+                    z.t, z.h, z.w
+                )));
+            }
+            parts.push(z);
+        }
+        Ok(Some(Volume::cat_t(&parts)))
+    }
+
+    /// LongLive-H3: T2VA, or T2VA with memory pictures, through the chunked
+    /// sampler ([`crate::chunked`]), noise from the request's seed in the
+    /// release's draw order (the pictures' context noise from the memory
+    /// seed). Returns the target latent and audio rows like
+    /// [`Pipeline::denoise`].
     #[allow(clippy::too_many_arguments)]
     pub fn denoise_chunked(
         &self,
@@ -617,9 +697,9 @@ impl<B: Backend> Pipeline<B> {
         on: &mut dyn FnMut(Event<'_>),
     ) -> Result<(Volume, Vec<f32>)> {
         let cfg = &self.dit.cfg;
-        if !req.keyframes.is_empty() || !req.references.is_empty() || req.continuation.is_some() {
+        if !req.keyframes.is_empty() || req.continuation.is_some() {
             return Err(Error::Config(
-                "the chunked sampler (LongLive-H3) is text-to-video+audio only".into(),
+                "the chunked sampler (LongLive-H3) takes a prompt and memory pictures: no keyframes or continuation".into(),
             ));
         }
         if req.prompt.tags.iter().any(|&g| g != TEXT_TAG) {
@@ -628,9 +708,9 @@ impl<B: Backend> Pipeline<B> {
             ));
         }
         let g = &req.geometry;
-        if g.frames != h3_core::packing::MIN_ALIGNED_FRAMES {
+        if g.frames < h3_core::packing::MIN_ALIGNED_FRAMES {
             return Err(Error::Geometry(format!(
-                "LongLive-H3 is released for {} frames only (8 chunks), not {}",
+                "LongLive-H3 renders 17k + 5 frames from {} up, not {}",
                 h3_core::packing::MIN_ALIGNED_FRAMES,
                 g.frames
             )));
@@ -639,11 +719,25 @@ impl<B: Backend> Pipeline<B> {
         g.validate(ratio)?;
         let (lt, lh, lw) = g.latent(ratio);
         let (_, ph, pw) = cfg.patch;
-        let geo =
-            h3_core::chunked::ChunkGeometry::new(lt, g.audio_latents(), (lh / ph) * (lw / pw))?;
+        let per = (lh / ph) * (lw / pw);
+        let geo = h3_core::chunked::ChunkGeometry::new(lt, g.audio_latents(), per)?;
+        let layout = h3_core::chunked::memory_layout(
+            req.references.len(),
+            req.memory.ref_seconds.as_deref(),
+            req.memory.video_start_seconds,
+        )?;
+        if req.memory.keep.len() > req.references.len() {
+            return Err(Error::Config(format!(
+                "{} keep masks for {} memory pictures",
+                req.memory.keep.len(),
+                req.references.len()
+            )));
+        }
+        let keep = h3_core::chunked::memory_keep(&req.memory.keep, req.references.len(), per)?;
         let t0 = Instant::now();
         let text_rows = req.prompt.rows(cfg.text_dim);
         let text = self.dit.refine_text(be, &req.prompt.embeds);
+        let memory = self.memory_latents(be, req, (lh, lw))?;
         be.sync();
         t.prepare_s = t0.elapsed().as_secs_f64();
         let t1 = Instant::now();
@@ -665,7 +759,11 @@ impl<B: Backend> Pipeline<B> {
         };
         be.sync();
         t.adaln_s = t1.elapsed().as_secs_f64();
-        let rows: usize = text_rows + (0..geo.chunks()).map(|c| geo.rows(c)).sum::<usize>();
+        let mem_rows = keep.as_ref().map_or(req.references.len() * per, |k| {
+            k.iter().filter(|b| **b).count()
+        });
+        let rows: usize =
+            text_rows + mem_rows + (0..geo.chunks()).map(|c| geo.rows(c)).sum::<usize>();
         on(Event::Prepared {
             secs: t.prepare_s + t.adaln_s,
             tokens: rows,
@@ -676,6 +774,12 @@ impl<B: Backend> Pipeline<B> {
             plan,
             attention: req.attention,
             ffn_chunk: req.ffn_chunk,
+            shift: layout.shift,
+            memory: memory.as_ref().map(|latents| MemoryInput {
+                latents,
+                offsets: &layout.offsets,
+                keep: keep.as_deref(),
+            }),
         };
         let mut rng = Rng::new(req.seed);
         let out =
@@ -851,6 +955,11 @@ impl<B: Backend> Pipeline<B> {
                 self.denoise_chunked(be, src, adapters, tables, req, plan, &mut t, on)?;
             (latent, audio, req.geometry.audio_latents())
         } else {
+            if !req.memory.is_empty() {
+                return Err(Error::Config(
+                    "ref_seconds / video_start_seconds / keep masks belong to the chunked sampler (LongLive-H3)".into(),
+                ));
+            }
             let prep = self.prepare(be, req)?;
             let (latent, audio) =
                 self.denoise(be, src, adapters, tables, req, &prep, &mut t, on)?;
@@ -973,6 +1082,7 @@ mod tests {
             keyframes: vec![(Anchor::First, keyframe)],
             references: vec![],
             continuation: None,
+            memory: Default::default(),
             sampler: SamplerPlan::Schedules {
                 video: Schedule::from_rungs(&PIKA_KNOTS, 12.0, StepRule::Renoise).unwrap(),
                 audio: Schedule::from_rungs(&PIKA_KNOTS, 12.0, StepRule::Renoise).unwrap(),
@@ -1021,6 +1131,7 @@ mod tests {
             keyframes: vec![],
             references: vec![],
             continuation: None,
+            memory: Default::default(),
             sampler: SamplerPlan::Chunked(plan.clone()),
             attention: Attention::Dense {
                 qk8: false,
@@ -1044,7 +1155,167 @@ mod tests {
         assert_eq!(steps, 24);
         assert_eq!((out.width, out.height), (64, 32));
         assert!(out.frames > 0 && out.audio.is_some());
+        // Any 17k + 5 length from 124 up: 141 frames are 9 chunks.
         req.geometry.frames = 141;
+        let mut steps = 0;
+        let out = pipe
+            .generate(&be, &src, &[], None, &req, &mut |e| {
+                if let Event::Step { total, .. } = e {
+                    assert_eq!(total, 27);
+                    steps += 1;
+                }
+            })
+            .unwrap();
+        assert_eq!((steps, out.frames), (27, 141));
+        req.geometry.frames = 124;
+        // The memory fields are the chunked sampler's.
+        let mut other = Request {
+            prompt: req.prompt.clone(),
+            sampler: SamplerPlan::Schedules {
+                video: Schedule::uniform(3, 12.0).unwrap(),
+                audio: Schedule::uniform(3, 3.0).unwrap(),
+            },
+            memory: MemoryRequest {
+                video_start_seconds: Some(2.0),
+                ..Default::default()
+            },
+            ..chunked_request(&req)
+        };
+        assert!(
+            pipe.generate(&be, &src, &[], None, &other, &mut |_| {})
+                .is_err()
+        );
+        other.memory = Default::default();
+        assert!(
+            pipe.generate(&be, &src, &[], None, &other, &mut |_| {})
+                .is_ok()
+        );
+    }
+
+    /// A `Request` sharing `r`'s inputs (the struct has no `Default`).
+    fn chunked_request(r: &Request) -> Request {
+        Request {
+            prompt: r.prompt.clone(),
+            geometry: r.geometry,
+            seed: r.seed,
+            keyframes: vec![],
+            references: vec![],
+            continuation: None,
+            memory: Default::default(),
+            sampler: r.sampler.clone(),
+            attention: r.attention,
+            dense_first_steps: r.dense_first_steps,
+            ffn_chunk: r.ffn_chunk,
+            tiling: r.tiling,
+            preview: r.preview,
+        }
+    }
+
+    /// Memory pictures through `generate`: two images at the canvas in the
+    /// sink layout with a keep mask; a shifted T2VA; the refusals (a video
+    /// reference, a sink layout without its video start, a keyframe).
+    #[test]
+    fn chunked_memory_pictures_generate() {
+        let be = Cpu;
+        let cfg = H3Config::tiny();
+        let src = Synthetic { seed: 1 };
+        let pipe = Pipeline {
+            dit: H3Dit::load(&be, cfg.clone(), &src, &Default::default(), &[]).unwrap(),
+            vae: Some(VideoVae::load(&be, VideoVaeConfig::tiny(), &src, true, true).unwrap()),
+            audio_vae: Some(
+                AudioVae::load(&be, AudioVaeConfig::tiny(), &src, false, true).unwrap(),
+            ),
+            tae: Some(TaeH3::load(&be, TaeH3Config::tiny(), &src).unwrap()),
+        };
+        let plan = crate::chunked::ChunkPlan::new(2, h3_core::schedule::Shifts::H3).unwrap();
+        let mut r = Rng::new(3);
+        let picture = |seed: u64| {
+            let mut r = Rng::new(seed);
+            Reference::Image(Volume::from_data(
+                3,
+                1,
+                32,
+                64,
+                r.uniform(3 * 32 * 64, 1.0)
+                    .iter()
+                    .map(|x| x.abs())
+                    .collect(),
+            ))
+        };
+        // 64×32 canvas: a 2×1 token grid per picture.
+        let mut req = Request {
+            prompt: Prompt::text_only(r.normal(4 * cfg.text_dim), cfg.text_dim),
+            geometry: Geometry {
+                width: 64,
+                height: 32,
+                frames: 124,
+            },
+            seed: 7,
+            keyframes: vec![],
+            references: vec![picture(1), picture(2)],
+            continuation: None,
+            memory: MemoryRequest {
+                ref_seconds: Some(vec![0.0, 0.25]),
+                video_start_seconds: Some(2.0),
+                keep: vec![Some(vec![true, false]), None],
+            },
+            sampler: SamplerPlan::Chunked(plan.clone()),
+            attention: Attention::Dense {
+                qk8: false,
+                pv8: false,
+            },
+            dense_first_steps: 0,
+            ffn_chunk: usize::MAX,
+            tiling: None,
+            preview: true,
+        };
+        let mut tokens = 0;
+        let out = pipe
+            .generate(&be, &src, &[], None, &req, &mut |e| {
+                if let Event::Prepared { tokens: n, .. } = e {
+                    tokens = n;
+                }
+            })
+            .unwrap();
+        assert!(out.frames > 0 && out.audio.is_some());
+        // 4 text rows + 3 kept memory rows + the chunks' rows.
+        let chunks: usize = {
+            let g = h3_core::chunked::ChunkGeometry::new(37, 207, 2).unwrap();
+            (0..g.chunks()).map(|c| g.rows(c)).sum()
+        };
+        assert_eq!(tokens, 4 + 3 + chunks);
+        // The same pictures without masks or times: the ref2va layout.
+        req.memory = Default::default();
+        assert!(
+            pipe.generate(&be, &src, &[], None, &req, &mut |_| {})
+                .is_ok()
+        );
+        // A shifted T2VA (no pictures).
+        req.references.clear();
+        req.memory.video_start_seconds = Some(2.0);
+        assert!(
+            pipe.generate(&be, &src, &[], None, &req, &mut |_| {})
+                .is_ok()
+        );
+        // Refusals.
+        req.references = vec![picture(1)];
+        req.memory = MemoryRequest {
+            ref_seconds: Some(vec![0.0]),
+            video_start_seconds: None,
+            keep: vec![],
+        };
+        assert!(
+            pipe.generate(&be, &src, &[], None, &req, &mut |_| {})
+                .is_err()
+        );
+        req.memory = Default::default();
+        req.references = vec![Reference::Audio([vec![0.0; 64], vec![0.0; 64]])];
+        assert!(
+            pipe.generate(&be, &src, &[], None, &req, &mut |_| {})
+                .is_err()
+        );
+        req.references.clear();
+        req.keyframes = vec![(Anchor::First, Volume::zeros(3, 1, 32, 64))];
         assert!(
             pipe.generate(&be, &src, &[], None, &req, &mut |_| {})
                 .is_err()
