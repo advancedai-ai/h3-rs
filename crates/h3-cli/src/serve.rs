@@ -57,15 +57,20 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use h3_core::{
     Backend,
+    chunked::{
+        DEFAULT_REF_SECONDS, DEFAULT_VIDEO_START_SECONDS, TICKS_PER_SECOND, TOKEN_CELL,
+        memory_layout, shot_frames,
+    },
     config::{AudioVaeConfig, H3Config, TaeH3Config, VideoVaeConfig},
     packing::{self, Anchor, Geometry},
     rng::Rng,
     schedule::Schedule,
-    variant::{Task, Variant},
+    variant::{Sampler, Task, Variant},
     weights::{SafetensorsDir, Synthetic},
 };
 use h3_model::{
     audio_vae::AudioVae,
+    chunked::ChunkPlan,
     dit::{AdalnTables, H3Dit, LoadOptions},
     esrgan::{Esrgan, EsrganConfig},
     pipeline::{Event, Pipeline, Prompt, Request},
@@ -87,7 +92,9 @@ pub const SMALL_BODY: usize = 64 * 1024;
 /// continuation (base64 of a 124-frame 768p Y4M is ~60 MiB at 4:2:0).
 pub const MAX_BODY: usize = 64 << 20;
 /// The request fields that carry media.
-const MEDIA_FIELDS: [&str; 4] = ["first_image", "last_image", "refs", "continue"];
+const MEDIA_FIELDS: [&str; 5] = ["first_image", "last_image", "refs", "continue", "ref_masks"];
+/// The request fields of LongLive-H3's memory pictures.
+const MEMORY_FIELDS: [&str; 3] = ["ref_seconds", "video_start_seconds", "ref_masks"];
 
 fn task_name(t: Task) -> &'static str {
     match t {
@@ -104,6 +111,9 @@ pub struct Settings {
     pub model: Option<Resolved>,
     pub gallery: Option<PathBuf>,
     pub synthetic: bool,
+    /// The preset the synthetic engine runs on the tiny model (`--variant`
+    /// with `--synthetic`: `longlive-h3` for the chunked sampler).
+    pub synthetic_variant: Variant,
     pub max_pixels: usize,
     pub max_frames: usize,
     pub allow_origin: Option<String>,
@@ -123,8 +133,16 @@ impl Settings {
     /// serves the preset's T2VA / FL2VA, unless the preset's adapters are
     /// per task (Pika), when only the start task's adapter is resident. A
     /// gallery engine has no conditioner, so no vision tower: T2VA only.
-    /// The synthetic engine runs the tiny pipeline on all three.
+    /// The synthetic engine runs the tiny pipeline on all three. A chunked
+    /// engine (LongLive-H3) serves its preset's T2VA and Ref2VA (memory
+    /// pictures: the one DiT, the VAE encoder, no vision tower) whatever the
+    /// start task or the encoder.
     pub fn served_tasks(&self) -> Vec<Task> {
+        if let Some(v) = self.variant()
+            && matches!(v.sampler, Sampler::Chunked { .. })
+        {
+            return v.tasks.clone();
+        }
         if self.synthetic {
             return vec![Task::T2va, Task::Fl2va, Task::Ref2va];
         }
@@ -151,6 +169,40 @@ impl Settings {
                 Task::T2va => r.task != Task::Ref2va && !(per_task_adapters && r.task != t),
             })
             .collect()
+    }
+
+    /// The variant the engine runs: the resolved model's, or the synthetic
+    /// engine's preset.
+    pub fn variant(&self) -> Option<&Variant> {
+        if self.synthetic {
+            Some(&self.synthetic_variant)
+        } else {
+            self.model.as_ref().map(|m| &m.variant)
+        }
+    }
+
+    /// A LongLive-H3 engine: the chunked sampler with memory pictures.
+    pub fn chunked(&self) -> bool {
+        self.variant()
+            .is_some_and(|v| matches!(v.sampler, Sampler::Chunked { .. }))
+    }
+
+    /// `/api/info`'s `memory`: what a chunked engine takes (the sink layout,
+    /// H3's 40 ticks per second, the shot lengths, Agentic LongLive's
+    /// defaults); `null` on every other engine.
+    fn memory_info(&self) -> Value {
+        if !self.chunked() {
+            return Value::Null;
+        }
+        json!({
+            "sink": true,
+            "ticks_per_second": TICKS_PER_SECOND,
+            "shot_frames": shot_frames(packing::MIN_ALIGNED_FRAMES, self.max_frames),
+            "ref_seconds": DEFAULT_REF_SECONDS,
+            "video_start_seconds": DEFAULT_VIDEO_START_SECONDS,
+            "token_cell": TOKEN_CELL,
+            "max_pictures": packing::MAX_REFERENCE_IMAGES,
+        })
     }
 
     /// The sample rate soundtracks are resampled to: the resident audio
@@ -198,6 +250,8 @@ struct Parsed {
     task: Task,
     /// Decoded media, sized on the engine thread.
     inputs: Inputs,
+    /// The chunked sampler's memory layout (`sink`, `ref2va`, `shift`, `t2va`).
+    memory_layout: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -236,6 +290,7 @@ struct Job {
     upscale: Upscale,
     task: Task,
     ref_count: usize,
+    memory_layout: Option<&'static str>,
     /// Taken by the engine thread when the job starts.
     inputs: Option<Inputs>,
     stage: Stage,
@@ -273,6 +328,7 @@ impl Job {
             upscale: p.upscale,
             task: p.task,
             ref_count: p.inputs.refs.len(),
+            memory_layout: p.memory_layout,
             inputs: Some(p.inputs),
             stage: Stage::Queued,
             tokens: 0,
@@ -300,7 +356,7 @@ impl Job {
     fn status(&self) -> Value {
         json!({
             "id": self.id, "prompt": self.prompt, "stage": self.stage.name(), "seed": self.seed,
-            "task": task_name(self.task), "ref_count": self.ref_count,
+            "task": task_name(self.task), "ref_count": self.ref_count, "memory_layout": self.memory_layout,
             "width": self.out.0, "height": self.out.1, "total_frames": self.geometry.frames,
             "canvas_width": self.geometry.width, "canvas_height": self.geometry.height,
             "tokens": self.tokens, "prompt_source": self.prompt_source, "encode_s": self.encode_s, "prepare_s": self.prepare_s,
@@ -443,7 +499,7 @@ pub fn engine<B: Backend>(
     let gallery_list = |g: &crate::gallery::Gallery| {
         json!(g.entries.iter().map(|e| &e.prompt).collect::<Vec<_>>())
     };
-    let (pipe, text, model, variant, src, adapters, tables): (
+    let (pipe, text, model, variant, src, adapters, mut tables): (
         Pipeline<B>,
         Text<B>,
         String,
@@ -470,7 +526,7 @@ pub fn engine<B: Backend>(
             dim: cfg.text_dim,
             only,
         };
-        let mut variant = Variant::by_name("fasth3-v2")?;
+        let mut variant = s.synthetic_variant.clone();
         variant.config = cfg.clone();
         let pipe = Pipeline {
             dit: H3Dit::load(
@@ -682,6 +738,17 @@ pub fn engine<B: Backend>(
             })
         }
     };
+    // A chunked sampler's clocks are fixed (0.999 and 1 − σ per stage), so
+    // its AdaLN tables are computed once here and reused by every job (the
+    // 13 B modulation weights take ~46 s per pass on the real model).
+    if let (None, Sampler::Chunked { nfe }) = (&tables, &variant.sampler) {
+        stage("computing the chunked sampler's AdaLN tables");
+        let plan = ChunkPlan::new(*nfe, variant.shifts)?;
+        tables = Some(
+            pipe.dit
+                .adaln_tables(&be, src.as_ref(), adapters, &plan.clocks(), None)?,
+        );
+    }
     stage("waiting for the device");
     be.sync();
     {
@@ -705,7 +772,9 @@ pub fn engine<B: Backend>(
     };
     let _ = Schedule::uniform;
     let pika = variant.pika_buckets;
-    let sizing = if s.synthetic {
+    let sizing = if s.chunked() {
+        Sizing::Memory
+    } else if s.synthetic {
         Sizing::Canvas
     } else if pika {
         Sizing::Release {
@@ -745,6 +814,7 @@ pub fn engine<B: Backend>(
                 references,
                 presented,
                 continuation,
+                memory,
             } = inputs::prepare(inputs, geometry, pika, sizing)?;
             let (p, tokens, source) = text.encode(&be, &prompt, &kf_images, &presented)?;
             drop(kf_images);
@@ -762,6 +832,7 @@ pub fn engine<B: Backend>(
                 keyframes,
                 references,
                 continuation,
+                memory,
                 sampler: sampler.clone(),
                 attention: s.attn.attention(&variant),
                 dense_first_steps: s.attn.dense_first_steps,
@@ -786,6 +857,8 @@ pub fn engine<B: Backend>(
                     Event::Step { index, total, secs } => {
                         shared.with(id, |j| {
                             j.steps.push(secs);
+                            // A chunked run's count follows its length.
+                            j.total_steps = total;
                             if index + 1 == total {
                                 j.stage = Stage::Decoding;
                             }
@@ -1069,7 +1142,7 @@ fn has_media_fields(v: &Value) -> bool {
 
 /// The media and task fields of a generate body, against the tasks this
 /// engine serves.
-fn parse_inputs(v: &Value, s: &Settings) -> Result<(Task, Inputs), String> {
+fn parse_inputs(v: &Value, s: &Settings) -> Result<(Task, Inputs, Option<&'static str>), String> {
     let rate = s.audio_rate();
     let mut inputs = Inputs::default();
     for (key, anchor) in [("first_image", Anchor::First), ("last_image", Anchor::Last)] {
@@ -1140,6 +1213,77 @@ fn parse_inputs(v: &Value, s: &Settings) -> Result<(Task, Inputs), String> {
             packing::MAX_REFERENCE_AUDIOS
         ));
     }
+    let chunked = s.chunked();
+    let mut layout_kind = None;
+    if !chunked && MEMORY_FIELDS.iter().any(|k| !v[*k].is_null()) {
+        return Err(
+            "`ref_seconds`, `video_start_seconds` and `ref_masks` belong to the longlive-h3 engine (memory pictures)."
+                .into(),
+        );
+    }
+    if chunked {
+        if let Some(r) = inputs.refs.iter().find(|r| r.kind() != "image") {
+            return Err(format!(
+                "This engine takes memory pictures (images) only, not a {} reference.",
+                r.kind()
+            ));
+        }
+        if !v["continue"].is_null() {
+            return Err(
+                "This engine takes no continuation clip (memory pictures carry the context)."
+                    .into(),
+            );
+        }
+        inputs.ref_seconds = match &v["ref_seconds"] {
+            Value::Null => None,
+            Value::Array(a) => Some(
+                a.iter()
+                    .map(|x| {
+                        x.as_f64()
+                            .ok_or("`ref_seconds` must be numbers (seconds).".to_string())
+                    })
+                    .collect::<Result<Vec<f64>, String>>()?,
+            ),
+            _ => return Err("`ref_seconds` must be an array of seconds.".into()),
+        };
+        inputs.video_start_seconds = match &v["video_start_seconds"] {
+            Value::Null => None,
+            x => Some(
+                x.as_f64()
+                    .ok_or("`video_start_seconds` must be a number (seconds).".to_string())?,
+            ),
+        };
+        match &v["ref_masks"] {
+            Value::Null => {}
+            Value::Array(items) => {
+                if items.len() > inputs.refs.len() {
+                    return Err(format!(
+                        "`ref_masks` has {} entries for {} references.",
+                        items.len(),
+                        inputs.refs.len()
+                    ));
+                }
+                for (i, m) in items.iter().enumerate() {
+                    inputs.ref_masks.push(match m {
+                        Value::Null => None,
+                        _ => Some(image_field(m, &format!("ref_masks[{i}]"))?),
+                    });
+                }
+            }
+            _ => {
+                return Err(
+                    "`ref_masks` must be an array (null or an image per reference).".into(),
+                );
+            }
+        }
+        let layout = memory_layout(
+            inputs.refs.len(),
+            inputs.ref_seconds.as_deref(),
+            inputs.video_start_seconds,
+        )
+        .map_err(|e| format!("{e}."))?;
+        layout_kind = Some(layout.kind.name());
+    }
     if !v["continue"].is_null() {
         let (frames, _) = video_field(&v["continue"], "continue")?;
         if !packing::CONTINUATION_FRAMES.contains(&frames.len()) {
@@ -1199,7 +1343,7 @@ fn parse_inputs(v: &Value, s: &Settings) -> Result<(Task, Inputs), String> {
         }
         _ => {}
     }
-    Ok((task, inputs))
+    Ok((task, inputs, layout_kind))
 }
 
 #[cfg(test)]
@@ -1285,7 +1429,7 @@ fn parse_value(v: &Value, s: &Settings, pika: bool) -> Result<Parsed, String> {
             .map(|d| d.as_nanos() as u64 % 1_000_000_000)
             .unwrap_or(7)
     });
-    let (task, inputs) = parse_inputs(v, s)?;
+    let (task, inputs, memory_layout) = parse_inputs(v, s)?;
     Ok(Parsed {
         prompt,
         geometry: g,
@@ -1294,6 +1438,7 @@ fn parse_value(v: &Value, s: &Settings, pika: bool) -> Result<Parsed, String> {
         upscale,
         task,
         inputs,
+        memory_layout,
     })
 }
 
@@ -1312,9 +1457,12 @@ pub fn serve(
             "ready": false, "error": null, "backend": null, "model": null,
             "synthetic": s.synthetic, "gallery": null,
             "max_pixels": s.max_pixels, "max_frames": s.max_frames, "fps": packing::FPS, "sample_rate": 32000,
-            "variant": s.model.as_ref().map(|m| m.variant.name.clone()), "pika": pika,
+            "width": 1344, "height": 768, "frames": 124,
+            "variant": s.variant().map(|v| v.name.clone()), "pika": pika,
             "task": s.model.as_ref().map(|m| task_name(m.task)),
             "tasks": tasks,
+            "memory": s.memory_info(),
+            "running": null,
             "inputs": {"max_body_bytes": MAX_BODY, "max_body_bytes_without_media": SMALL_BODY,
                        "max_image_pixels": media::MAX_DECODED_PIXELS},
         })),
@@ -1381,6 +1529,12 @@ pub fn serve(
                 let mut info = shared.info.lock().unwrap().clone();
                 let jobs = shared.jobs.lock().unwrap();
                 info["queued"] = json!(jobs.iter().filter(|j| j.stage == Stage::Queued).count());
+                // The job being made (none between jobs): a host's idle timer reads it.
+                info["running"] = json!(
+                    jobs.iter()
+                        .find(|j| !matches!(j.stage, Stage::Queued | Stage::Done | Stage::Failed))
+                        .map(|j| j.id)
+                );
                 drop(jobs);
                 respond_json(req, 200, &info, &cors);
             }
@@ -1637,6 +1791,7 @@ mod tests {
             model: None,
             gallery: None,
             synthetic: true,
+            synthetic_variant: Variant::by_name("fasth3-v2").unwrap(),
             max_pixels: 1344 * 768,
             max_frames: 243,
             allow_origin: None,
@@ -1916,6 +2071,111 @@ mod tests {
         let mut none = settings(false);
         none.synthetic = false;
         assert!(names(&none).is_empty());
+        // LongLive-H3 serves T2VA and its memory pictures from the one DiT,
+        // gallery or not, whatever the start task.
+        assert_eq!(
+            names(&model_settings("longlive-h3", Task::T2va, true)),
+            ["t2va", "ref2va"]
+        );
+        assert_eq!(
+            names(&model_settings("longlive-h3", Task::Ref2va, false)),
+            ["t2va", "ref2va"]
+        );
+        let mut ll = settings(false);
+        ll.synthetic_variant = Variant::by_name("longlive-h3").unwrap();
+        assert_eq!(names(&ll), ["t2va", "ref2va"]);
+        assert!(ll.chunked() && ll.memory_info()["sink"] == json!(true));
+        assert!(settings(false).memory_info().is_null());
+    }
+
+    /// The memory fields: parsed and checked against the worker's layout
+    /// rules on a chunked engine, refused elsewhere.
+    #[test]
+    fn memory_fields_parse_on_the_chunked_engine() {
+        let mut s = settings(false);
+        s.synthetic_variant = Variant::by_name("longlive-h3").unwrap();
+        let im = png(8, 8, 1);
+        let body = |extra: Value| {
+            let mut v = json!({"prompt": "a fox", "width": 64, "height": 32, "frames": 141,
+                "refs": [{"kind": "image", "b64": b64(&im), "mime": "image/png"},
+                         {"kind": "image", "b64": b64(&im), "mime": "image/png"}]});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            v.to_string()
+        };
+        let p = parse_request(
+            &body(
+                json!({"ref_seconds": [0.0, 0.25], "video_start_seconds": 2.0,
+                         "ref_masks": [null, image_json(&im, "image/png")]}),
+            ),
+            &s,
+            false,
+        )
+        .unwrap();
+        assert_eq!((p.task, p.memory_layout), (Task::Ref2va, Some("sink")));
+        assert_eq!(p.geometry.frames, 141);
+        assert_eq!(p.inputs.ref_seconds, Some(vec![0.0, 0.25]));
+        assert_eq!(p.inputs.video_start_seconds, Some(2.0));
+        assert_eq!(
+            p.inputs
+                .ref_masks
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>(),
+            [false, true]
+        );
+        let p = parse_request(&body(json!({})), &s, false).unwrap();
+        assert_eq!(p.memory_layout, Some("ref2va"));
+        let p = parse_request(
+            r#"{"prompt":"a fox","width":64,"height":32,"video_start_seconds":2}"#,
+            &s,
+            false,
+        )
+        .unwrap();
+        assert_eq!((p.task, p.memory_layout), (Task::T2va, Some("shift")));
+        let p = parse_request(r#"{"prompt":"a fox","width":64,"height":32}"#, &s, false).unwrap();
+        assert_eq!(p.memory_layout, Some("t2va"));
+        let err = |extra: Value| parse_request(&body(extra), &s, false).unwrap_err();
+        assert!(err(json!({"ref_seconds": [0.0, 0.25]})).contains("video_start_seconds"));
+        assert!(
+            err(json!({"ref_seconds": [0.0, 2.0], "video_start_seconds": 2.0})).contains("sink")
+        );
+        assert!(err(json!({"ref_seconds": [0.0], "video_start_seconds": 2.0})).contains("sink"));
+        assert!(err(json!({"ref_seconds": "x"})).contains("ref_seconds"));
+        assert!(err(json!({"ref_masks": [null, null, null]})).contains("ref_masks"));
+        assert!(err(json!({"ref_masks": [image_json(&im, "image/gif")]})).contains("ref_masks[0]"));
+        assert!(
+            err(json!({"refs": [{"kind": "video", "b64": b64(&y4m(22, 8, 8))}]}))
+                .contains("memory pictures")
+        );
+        assert!(err(json!({"continue": {"b64": b64(&y4m(5, 8, 8))}})).contains("continuation"));
+        // Keyframes: refused beside pictures (Ref2VA), and FL2VA is not served.
+        assert!(err(json!({"first_image": image_json(&im, "image/png")})).contains("keyframes"));
+        assert!(
+            parse_request(
+                &format!(
+                    r#"{{"prompt":"a fox","width":64,"height":32,"first_image":{}}}"#,
+                    image_json(&im, "image/png")
+                ),
+                &s,
+                false
+            )
+            .unwrap_err()
+            .contains("fl2va not supported")
+        );
+        // On every other engine the fields are refused.
+        let other = settings(false);
+        assert!(
+            parse_request(
+                r#"{"prompt":"a fox","width":64,"height":32,"video_start_seconds":2}"#,
+                &other,
+                false
+            )
+            .unwrap_err()
+            .contains("longlive-h3")
+        );
+        assert!(has_media_fields(&json!({"ref_masks": [null]})));
     }
 
     #[test]
@@ -2281,6 +2541,159 @@ mod tests {
                 Some("queued" | "encoding" | "preparing" | "denoising" | "decoding" | "done")
             ),
             "{st}"
+        );
+    }
+
+    /// `h3 serve --synthetic --variant longlive-h3`: the tiny chunked
+    /// sampler over HTTP, T2VA and memory pictures (the sink layout, a keep
+    /// mask), `/api/info`'s `memory` / `variant` / `running`, the job's
+    /// fields a host muxes from.
+    #[test]
+    fn synthetic_longlive_engine_takes_memory_pictures() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let addr = format!("127.0.0.1:{port}");
+        let mut s = settings(false);
+        s.addr = addr.clone();
+        s.max_frames = 141;
+        s.synthetic_variant = Variant::by_name("longlive-h3").unwrap();
+        std::thread::spawn(move || {
+            serve(s, |s, shared, rx| engine(h3_cpu::Cpu, s, shared, rx)).unwrap();
+        });
+        let t = Instant::now();
+        let info = loop {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if let Ok(st) = std::net::TcpStream::connect(&addr) {
+                drop(st.shutdown(std::net::Shutdown::Both));
+                let (_, info) = http_json(&addr, "GET", "/api/info", None);
+                assert!(info["error"].is_null(), "{info}");
+                if info["ready"].as_bool() == Some(true) {
+                    break info;
+                }
+            }
+            assert!(t.elapsed().as_secs() < 300, "engine did not come up");
+        };
+        assert_eq!(info["tasks"], json!(["t2va", "ref2va"]));
+        assert_eq!(info["variant"], json!("longlive-h3"));
+        assert_eq!(info["fps"], json!(packing::FPS));
+        assert_eq!(
+            (info["width"].as_u64(), info["height"].as_u64()),
+            (Some(1344), Some(768))
+        );
+        assert_eq!(info["running"], Value::Null);
+        let m = &info["memory"];
+        assert_eq!(m["sink"], json!(true));
+        assert_eq!(m["ticks_per_second"], json!(40.0));
+        assert_eq!(m["shot_frames"], json!([124, 141]));
+        assert_eq!(m["ref_seconds"], json!([0.0, 0.25, 0.5]));
+        assert_eq!(m["video_start_seconds"], json!(2.0));
+        assert_eq!(m["token_cell"], json!(32));
+
+        // T2VA at 124 frames; `running` names the job while it is made.
+        let body = json!({"prompt": "a fox", "width": 32, "height": 32, "frames": 124, "seed": 3});
+        let (code, v) = http_json(&addr, "POST", "/api/generate", Some(&body.to_string()));
+        assert_eq!(code, 200, "{v}");
+        let id = v["id"].as_u64().unwrap();
+        let t = Instant::now();
+        loop {
+            let (_, info) = http_json(&addr, "GET", "/api/info", None);
+            if info["running"] == json!(id) {
+                break;
+            }
+            let (_, st) = http_json(&addr, "GET", &format!("/api/jobs/{id}"), None);
+            assert!(
+                !matches!(st["stage"].as_str(), Some("done" | "failed")),
+                "the job ended before `running` named it: {st}"
+            );
+            assert!(t.elapsed().as_secs() < 120, "`running` never named the job");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let st = wait_job(&addr, id);
+        assert_eq!(st["stage"], json!("done"), "{st}");
+        assert_eq!(st["task"], json!("t2va"));
+        assert_eq!(st["memory_layout"], json!("t2va"));
+        assert_eq!(st["seed"], json!(3));
+        assert_eq!(st["audio"], json!(true));
+        assert_eq!(
+            (st["width"].as_u64(), st["height"].as_u64()),
+            (Some(32), Some(32))
+        );
+        assert_eq!(st["frames"], json!(124));
+        assert_eq!(st["total_steps"], json!(24));
+        assert_eq!(st["steps"].as_array().unwrap().len(), 24);
+        let (_, info) = http_json(&addr, "GET", "/api/info", None);
+        assert_eq!(info["running"], Value::Null);
+        // The frames route: a 16-byte header (width, height, first, count) + RGB8.
+        let (code, raw) = http(
+            &addr,
+            "GET",
+            &format!("/api/jobs/{id}/frames?from=122"),
+            None,
+        );
+        assert_eq!(code, 200);
+        let u = |i: usize| u32::from_le_bytes(raw[i..i + 4].try_into().unwrap());
+        assert_eq!((u(0), u(4), u(8), u(12)), (32, 32, 122, 2));
+        assert_eq!(raw.len(), 16 + 2 * 32 * 32 * 3);
+
+        // Memory pictures: two pictures on the sink layout, one with a mask,
+        // a 141-frame shot (9 chunks × 3).
+        let body = json!({
+            "prompt": "a fox", "width": 32, "height": 32, "frames": 141, "seed": 3,
+            "refs": [
+                {"kind": "image", "b64": b64(&png(48, 24, 2)), "mime": "image/png"},
+                {"kind": "image", "b64": b64(&png(16, 16, 200)), "mime": "image/png"},
+            ],
+            "ref_seconds": [0.0, 0.25], "video_start_seconds": 2.0,
+            "ref_masks": [null, image_json(&png(64, 64, 255), "image/png")],
+        });
+        let (code, v) = http_json(&addr, "POST", "/api/generate", Some(&body.to_string()));
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["task"], json!("ref2va"));
+        let st = wait_job(&addr, v["id"].as_u64().unwrap());
+        assert_eq!(st["stage"], json!("done"), "{st}");
+        assert_eq!(
+            (
+                st["task"].as_str(),
+                st["ref_count"].as_u64(),
+                st["memory_layout"].as_str()
+            ),
+            (Some("ref2va"), Some(2), Some("sink"))
+        );
+        assert_eq!(st["frames"], json!(141));
+        assert_eq!(st["total_steps"], json!(27));
+        let f = |k: &str| st[k].as_f64().unwrap_or(0.0);
+        eprintln!(
+            "memory job: encode {:.1}s prepare {:.1}s steps {} decode {:.1}s total {:.1}s",
+            f("encode_s"),
+            f("prepare_s"),
+            st["steps"].as_array().unwrap().len(),
+            f("decode_s"),
+            f("total_s")
+        );
+
+        // Refusals with their reasons: a bad layout, a video reference, FL2VA.
+        let bad = |extra: Value| {
+            let mut b = json!({"prompt": "a fox", "width": 32, "height": 32, "frames": 124});
+            for (k, x) in extra.as_object().unwrap() {
+                b[k] = x.clone();
+            }
+            let (code, v) = http_json(&addr, "POST", "/api/generate", Some(&b.to_string()));
+            assert_eq!(code, 400, "{v}");
+            v["error"].as_str().unwrap().to_string()
+        };
+        let pic = json!({"kind": "image", "b64": b64(&png(8, 8, 2)), "mime": "image/png"});
+        assert!(
+            bad(json!({"refs": [pic.clone()], "ref_seconds": [3.0], "video_start_seconds": 2.0}))
+                .contains("sink")
+        );
+        assert!(
+            bad(json!({"refs": [{"kind": "video", "b64": b64(&y4m(22, 32, 16))}]}))
+                .contains("memory pictures")
+        );
+        assert!(
+            bad(json!({"first_image": image_json(&png(8, 8, 1), "image/png")})).contains("fl2va")
         );
     }
 }

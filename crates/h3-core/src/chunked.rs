@@ -31,6 +31,9 @@ use crate::{
 
 /// One chunk's rotary positions (`[t, h, w]` per row, audio rows first).
 pub type ChunkPositions = Vec<[f64; 3]>;
+/// `ChunkGeometry::positions_with`'s result: the text rows, the memory rows
+/// (picture-major) and every chunk's rows.
+pub type Positioned = (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<ChunkPositions>);
 
 /// The clean clock of text and of every finished (context) chunk; a context
 /// chunk's input is `0.999 · clean + (1 − 0.999) · context noise` (f32).
@@ -359,7 +362,7 @@ impl ChunkGeometry {
         patch: (usize, usize, usize),
         shift: f64,
         mem_offsets: &[f64],
-    ) -> Result<(Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<ChunkPositions>)> {
+    ) -> Result<Positioned> {
         let n = self.audio_latents();
         let layout: Layout = packing::build_layout(
             &vec![TEXT_TAG; text],

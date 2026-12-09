@@ -2,17 +2,19 @@
 //! frames / soundtracks, the continuation clip) and their sizing to the
 //! model's contracts: keyframes at the canvas, reference images at the
 //! reference short edge, reference videos at H3's canvas rule, the
-//! continuation at the canvas. `generate` fills them from files and `serve`
-//! from a request's base64 fields; both hand [`prepare`]'s result to the
-//! pipeline, so the two paths cannot drift apart.
+//! continuation at the canvas; LongLive-H3's memory pictures (and their
+//! masks) cover-cropped to the canvas. `generate` fills them from files and
+//! `serve` from a request's base64 fields; both hand [`prepare`]'s result to
+//! the pipeline, so the two paths cannot drift apart.
 
 use anyhow::{Result, bail};
 use h3_core::{
+    chunked::{TOKEN_CELL, TOKEN_KEEP_MIN_FRAC, token_keep},
     packing::{self, Anchor, Geometry},
     variant::Task,
 };
 use h3_model::{
-    pipeline::{Continuation, Reference},
+    pipeline::{Continuation, MemoryRequest, Reference},
     vae::Volume,
 };
 use h3_text::{
@@ -55,11 +57,23 @@ pub struct Inputs {
     pub refs: Vec<RefInput>,
     /// 5 / 22 / 39 frames and an optional 32 kHz stereo soundtrack.
     pub continuation: Option<(Vec<Image>, Option<[Vec<f32>; 2]>)>,
+    /// LongLive-H3's memory layout: one foreground mask or `None` per
+    /// reference (may be shorter), the pictures' times and the shot's start.
+    pub ref_masks: Vec<Option<Image>>,
+    pub ref_seconds: Option<Vec<f64>>,
+    pub video_start_seconds: Option<f64>,
 }
 
 impl Inputs {
     pub fn is_empty(&self) -> bool {
         self.keyframes.is_empty() && self.refs.is_empty() && self.continuation.is_none()
+    }
+
+    /// Whether any of the chunked sampler's memory fields is set.
+    pub fn has_memory_fields(&self) -> bool {
+        !self.ref_masks.is_empty()
+            || self.ref_seconds.is_some()
+            || self.video_start_seconds.is_some()
     }
 
     /// The task these inputs imply: references or a continuation make a
@@ -93,6 +107,16 @@ impl std::fmt::Debug for Inputs {
                     .as_ref()
                     .map(|(fr, a)| (fr.len(), a.is_some())),
             )
+            .field(
+                "ref_masks",
+                &self
+                    .ref_masks
+                    .iter()
+                    .map(Option::is_some)
+                    .collect::<Vec<_>>(),
+            )
+            .field("ref_seconds", &self.ref_seconds)
+            .field("video_start_seconds", &self.video_start_seconds)
             .finish()
     }
 }
@@ -106,6 +130,11 @@ pub enum Sizing {
     /// Everything at the target canvas: the tiny synthetic pipeline, whose
     /// VAE cannot afford a 2048-pixel reference.
     Canvas,
+    /// LongLive-H3's memory pictures (Agentic LongLive's `cover_resize`):
+    /// reference images cover-scaled (bicubic) and centre-cropped to the
+    /// canvas, their masks likewise (bilinear) into keep grids; nothing is
+    /// presented to the conditioner, and videos / soundtracks are refused.
+    Memory,
 }
 
 /// Inputs sized for the pipeline and for the conditioner.
@@ -117,11 +146,61 @@ pub struct Prepared {
     /// The references as the conditioner sees them (Ref2VA).
     pub presented: Vec<PresentedRef>,
     pub continuation: Option<Continuation>,
+    /// The chunked sampler's memory layout (empty elsewhere).
+    pub memory: MemoryRequest,
+}
+
+/// The worker's `token_keep`: the mask as PIL's `L`, cover-resized
+/// (bilinear) and centre-cropped to the canvas, one bool per 32-pixel cell
+/// whose mean is at least 10 % foreground (row-major: the packed video rows
+/// of one latent frame).
+pub fn mask_keep(mask: &Image, g: Geometry) -> Result<Vec<bool>> {
+    let m = mask
+        .to_gray()
+        .cover_canvas(g.width, g.height, Filter::Bilinear);
+    let gray: Vec<f32> = m.rgb.chunks_exact(3).map(|p| p[0] as f32 / 255.0).collect();
+    Ok(token_keep(
+        &gray,
+        g.width,
+        g.height,
+        TOKEN_CELL,
+        TOKEN_KEEP_MIN_FRAC,
+    )?)
 }
 
 /// Size the inputs for canvas `g`. `pika`: Pika's keyframe rule (the first
 /// frame is letterboxed to the canvas, not stretched).
 pub fn prepare(inputs: Inputs, g: Geometry, pika: bool, sizing: Sizing) -> Result<Prepared> {
+    if inputs.has_memory_fields() && sizing != Sizing::Memory {
+        bail!(
+            "ref_seconds / video_start_seconds / reference masks belong to LongLive-H3's memory pictures (--variant longlive-h3)"
+        );
+    }
+    if inputs.ref_masks.len() > inputs.refs.len() {
+        bail!(
+            "{} reference masks for {} references",
+            inputs.ref_masks.len(),
+            inputs.refs.len()
+        );
+    }
+    let memory = if sizing == Sizing::Memory {
+        let mut keep = Vec::with_capacity(inputs.ref_masks.len());
+        for (j, m) in inputs.ref_masks.iter().enumerate() {
+            keep.push(match m {
+                Some(im) => {
+                    Some(mask_keep(im, g).map_err(|e| anyhow::anyhow!("reference mask {j}: {e}"))?)
+                }
+                None => None,
+            });
+        }
+        MemoryRequest {
+            ref_seconds: inputs.ref_seconds.clone(),
+            video_start_seconds: inputs.video_start_seconds,
+            keep,
+        }
+    } else {
+        MemoryRequest::default()
+    };
     let mut keyframes = Vec::new();
     let mut kf_images = Vec::new();
     for (anchor, im) in inputs.keyframes {
@@ -142,9 +221,22 @@ pub fn prepare(inputs: Inputs, g: Geometry, pika: bool, sizing: Sizing) -> Resul
                         im.resize(w, h, Filter::Lanczos)
                     }
                     Sizing::Canvas => im.fit_canvas(g.width, g.height, false),
+                    Sizing::Memory => {
+                        references.push(Reference::Image(
+                            im.cover_canvas(g.width, g.height, Filter::Bicubic)
+                                .to_volume(),
+                        ));
+                        continue;
+                    }
                 };
                 references.push(Reference::Image(im.to_volume()));
                 presented.push(PresentedRef::Image(im));
+            }
+            RefInput::Video { .. } | RefInput::Audio(_) if sizing == Sizing::Memory => {
+                bail!(
+                    "LongLive-H3 takes memory pictures (images) only, not a {} reference",
+                    r.kind()
+                );
             }
             RefInput::Video { frames, fps, audio } => {
                 if frames.len() < MIN_REFERENCE_FRAMES {
@@ -167,7 +259,7 @@ pub fn prepare(inputs: Inputs, g: Geometry, pika: bool, sizing: Sizing) -> Resul
                         packing::SHORT_EDGE,
                         packing::MAX_PIXELS,
                     )?,
-                    Sizing::Canvas => (g.height, g.width),
+                    Sizing::Canvas | Sizing::Memory => (g.height, g.width),
                 };
                 let fr: Vec<Image> = frames[..n]
                     .iter()
@@ -189,6 +281,9 @@ pub fn prepare(inputs: Inputs, g: Geometry, pika: bool, sizing: Sizing) -> Resul
         }
     }
     let continuation = match inputs.continuation {
+        Some(_) if sizing == Sizing::Memory => {
+            bail!("LongLive-H3 takes no continuation clip (memory pictures carry the context)")
+        }
         Some((frames, audio)) => {
             if !packing::CONTINUATION_FRAMES.contains(&frames.len()) {
                 bail!(
@@ -213,6 +308,7 @@ pub fn prepare(inputs: Inputs, g: Geometry, pika: bool, sizing: Sizing) -> Resul
         references,
         presented,
         continuation,
+        memory,
     })
 }
 
@@ -254,6 +350,7 @@ mod tests {
                 RefInput::Audio([vec![0.0; 100], vec![0.0; 100]]),
             ],
             continuation: Some((vec![im(8, 6); 5], None)),
+            ..Default::default()
         };
         let p = prepare(inputs, g, false, Sizing::Canvas).unwrap();
         assert_eq!(p.keyframes.len(), 2);
@@ -305,5 +402,98 @@ mod tests {
             ..Default::default()
         };
         assert!(prepare(inputs, g, false, Sizing::Canvas).is_err());
+    }
+
+    /// LongLive-H3's memory pictures: cover-cropped to the canvas and kept
+    /// from the conditioner; masks become keep grids by the worker's rule;
+    /// videos, soundtracks, a continuation and memory fields on another
+    /// sampler are refused.
+    #[test]
+    fn memory_pictures_are_cover_cropped_and_masked() {
+        let g = Geometry {
+            width: 64,
+            height: 32,
+            frames: 124,
+        };
+        // A 64×32 mask whose left cell is 1/8 foreground, the right one black.
+        let mut rgb = vec![0u8; 64 * 32 * 3];
+        for y in 0..4 {
+            for x in 0..32 {
+                rgb[(y * 64 + x) * 3..(y * 64 + x) * 3 + 3].copy_from_slice(&[255, 255, 255]);
+            }
+        }
+        let mask = Image::new(64, 32, rgb);
+        assert_eq!(mask_keep(&mask, g).unwrap(), [true, false]);
+        // A 2× larger mask of the same picture gives the same grid; a blank
+        // one keeps nothing (the pipeline then keeps the whole picture).
+        let big = mask.resize(128, 64, Filter::Bilinear);
+        assert_eq!(mask_keep(&big, g).unwrap(), [true, false]);
+        let black = Image::new(8, 8, vec![0; 8 * 8 * 3]);
+        assert_eq!(mask_keep(&black, g).unwrap(), [false, false]);
+        let inputs = Inputs {
+            refs: vec![RefInput::Image(im(30, 20)), RefInput::Image(im(300, 100))],
+            ref_masks: vec![Some(mask.clone())],
+            ref_seconds: Some(vec![0.0, 0.25]),
+            video_start_seconds: Some(2.0),
+            ..Default::default()
+        };
+        let p = prepare(inputs, g, false, Sizing::Memory).unwrap();
+        assert_eq!(p.references.len(), 2);
+        for r in &p.references {
+            match r {
+                Reference::Image(v) => assert_eq!((v.t, v.h, v.w), (1, 32, 64)),
+                _ => panic!("image"),
+            }
+        }
+        assert!(p.presented.is_empty());
+        assert_eq!(
+            p.memory,
+            MemoryRequest {
+                ref_seconds: Some(vec![0.0, 0.25]),
+                video_start_seconds: Some(2.0),
+                keep: vec![Some(vec![true, false])],
+            }
+        );
+        let refused = |inputs: Inputs, sizing: Sizing| prepare(inputs, g, false, sizing).is_err();
+        assert!(refused(
+            Inputs {
+                refs: vec![RefInput::Audio([vec![0.0; 10], vec![0.0; 10]])],
+                ..Default::default()
+            },
+            Sizing::Memory
+        ));
+        assert!(refused(
+            Inputs {
+                refs: vec![RefInput::Video {
+                    frames: vec![im(8, 8); 22],
+                    fps: None,
+                    audio: None
+                }],
+                ..Default::default()
+            },
+            Sizing::Memory
+        ));
+        assert!(refused(
+            Inputs {
+                continuation: Some((vec![im(8, 6); 5], None)),
+                ..Default::default()
+            },
+            Sizing::Memory
+        ));
+        assert!(refused(
+            Inputs {
+                refs: vec![RefInput::Image(im(8, 8))],
+                ref_masks: vec![None, None],
+                ..Default::default()
+            },
+            Sizing::Memory
+        ));
+        assert!(refused(
+            Inputs {
+                video_start_seconds: Some(2.0),
+                ..Default::default()
+            },
+            Sizing::Canvas
+        ));
     }
 }

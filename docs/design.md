@@ -51,7 +51,7 @@ of gathering.
 | `fasth3-omni` | FastVideo-FastH3-Omni-8-Step-V1 (`transformer_ref`) | PDD: 32 fine intervals, node indices 0,4,…,32; fused heads per block, initial noise ×0.999 | VSA 0.9 tile 128, reference regions at keep rate 0.1 | Ref2VA only |
 | `pika-flex` | Pika-Labs/Pika-H3-Flex adapters over the base | renoise knots 1000/750/500/250/100/40, noise from seed + 1 | dense | 480p / 768p buckets, both keyframes cover-cropped |
 | `regen-2k` | Open-H3-Regenerate-2K | sigmas 0.909375, 6/7, 2/3, 0 (Euler), video clock only, silent audio conditions | VSA optional | latent upscaler to 90×160, rank-576 LoRA, Sharp curve AdaLN branches (`adaln_t_table.bin` is fetched separately), decoded by the base model's 36-block VAE as in FastVideo's pipeline, or by the release's `vae_fast/` Sol decoder with `--fast-vae` (`fast_vae.rs`), 124 frames trimmed to 121 |
-| `longlive-h3` (`longlive`, `llh3`) | Andyson/LongLive-H3 `transformer` (LoRA merged; text encoder, tokenizer and VAEs from the base tree) | chunked autoregressive: 8 chunks × 3 evaluations (`--steps 4` for 4), shifts 12 / 3, CFG 1 | dense, K/V cache | T2VA only, 124 frames only |
+| `longlive-h3` (`longlive`, `llh3`) | Andyson/LongLive-H3 `transformer` (LoRA merged; text encoder, tokenizer and VAEs from the base tree) | chunked autoregressive: 8 chunks × 3 evaluations (`--steps 4` for 4), shifts 12 / 3, CFG 1 | dense, K/V cache | T2VA, and Agentic LongLive's memory pictures (`Ref2VA`: images in a memory slot of the cache); any 17k + 5 frames from 124 |
 
 A checkpoint's `fastvideo_inference.json` overrides the preset's sampler and
 VSA numbers.
@@ -109,6 +109,65 @@ random-weight Diffusers model, two import shims and a draw recorder) and
 the final latents at ~3e-7; widening the retained set by one chunk moves
 chunk 4 by 5e-3, so the test sees the mask. `h3 check` runs a tiny chunked
 rollout dense, streamed (exactly equal to resident), `--qk8` and `--pv8`.
+
+### Memory pictures: Agentic LongLive's sink layout
+
+Agentic LongLive (NVlabs/LongLive 9fc80b2, `Agentic-LongLive/agentic_longlive/
+workers/longlive_h3/`) drives LongLive-H3 shot by shot with "memory
+pictures": still images of the place (`G`) and of what was last seen (`M`),
+written into the K/V cache ahead of the video so that a new shot attends to
+them. Its `core.py` keeps the cache as `[text | memory | chunk 0 | rolling
+≤ 2 | current]`; `worker.py` turns the studio's request into a layout. Both
+are read as the reference and nothing of them is imported: h3-rs
+transcribes the rules.
+
+The memory pass runs once, right after the text pass, and writes slot 1 of
+`KvCache` (`h3_model::chunked::MEMORY_SLOT`; `slot_caps` and `cache_bytes`
+count it, `h3 plan` prints the cost per picture). Its rows are
+`patchify(0.999·lat + 0.001·eps)` for the pictures' latents `lat` (one
+latent frame each, concatenated on the time axis) and `eps` a draw from a
+generator seeded 20261019 (`MEMORY_NOISE_SEED`; `Noise::memory_draw`: the
+seeded path makes a fresh `Rng` for it, the replay path pops the next
+recorded draw, which is where the release draws it), at clock 0.999 with
+the video tag, reading text only. Picture `j` sits at positions `[text +
+offset_j, y, x]` on frame 0's spatial grid, the video's and audio's times
+move by `shift` (`ChunkGeometry::positions_with`), and every chunk's reads
+are text, memory, chunk 0, `c − 2`, `c − 1`, itself. The rows a mask drops
+are left out of the pass (and of their positions), as `mem_keep` does
+there.
+
+The layout (`h3_core::chunked::memory_layout`, 40 ticks per second) is the
+worker's: **sink** when `ref_seconds` is given, `offsets = 40·ref_seconds`
+non-decreasing with one entry per picture and the last below `shift =
+40·video_start_seconds` (else the worker's error, which `h3 serve` returns
+as a 400); **ref2va** when pictures come without times (offsets `0, 1, …`,
+shift the count); **shift** for `video_start_seconds > 0` without
+pictures; **t2va** otherwise. Keep masks follow `token_keep`: the mask as
+PIL `L`, bilinear cover-resize and centre crop to the canvas, a token kept
+when the mean of its 32×32 pixel cell is ≥ 0.1; a picture without a mask,
+or whose mask keeps nothing, keeps every token (`memory_keep`). Pictures
+are cover-resized (bicubic) and centre-cropped to the canvas and encoded
+through the video VAE as keyframes (`Pipeline::encode_visual_seeded`,
+seed 20261020 = the worker's `PICTURE_VAE_SEED`): the release samples the
+posterior through torch's generator, so the seed is the same number but
+not the same sample, like the rest of h3's noise. The shot length is any
+`17k + 5 ≥ 124` frames (`shot_frames`), the worker's menu.
+
+What is held to the release: `scripts/reference/make_longlive_h3_memory_
+fixture.py` runs `core.py` itself (imported from a checkout, with the same
+shims as the T2VA fixture plus a recorded `torch.randn` and the wrapped
+forward) on a tiny random-weight model with two pictures on the sink
+layout (offsets `[0, 10]`, shift 80) and a keep mask dropping 2 of the 12
+memory rows; `tests/parity_longlive_h3_memory.rs` replays its 53 draws and
+holds every evaluation and the final latents at ≤ 5e-7, and checks that
+dropping the mask or the shift moves the result by 3.5e-3, so the test
+sees both. `h3 check` has a tiny chunked rollout with pictures (`chunked
+sampler tiny memory pictures (sink layout, keep mask)`) on every backend.
+Not held: the picture VAE's sampling (seed parity with torch), the
+worker's HTTP protocol (h3-rs's `serve` fields are its own: `ref_seconds`,
+`video_start_seconds`, `ref_masks`, `/api/info`'s `memory`), and the
+FastH3-Omni worker's layout, which is not ported. Not yet run on a GPU or
+real weights.
 
 Measured on an RTX PRO 6000 Server Edition (`docs/runs/2026-12-08-runpod-pro6000-longlive-h3`): the bf16 rollout is 28.4 s of denoise, about 1.2 s per chunk's three evaluations, the first one of each chunk twice the others since it also writes the previous chunk at clock 0.999; MXFP8 + FP8 P·V + the fast VAE make the 5.2 s clip in 23.0 s after the prompt. The commands, with the tree on the EU volume at
 `/workspace/weights/longlive-h3/`, beside h3-base's text encoder,
