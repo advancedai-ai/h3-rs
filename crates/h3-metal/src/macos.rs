@@ -862,14 +862,33 @@ impl Metal {
     ) {
         assert!(d <= 128, "attention kernel supports head_dim <= 128");
         assert!(heads.is_multiple_of(kv_heads));
-        let pipe = self.pipeline("attention", "fw_attention", shaders::ATTENTION.to_string());
+        // fw_attention_sg (a simdgroup per row, registers only) unless
+        // H3_METAL_ATTN_V1=1 asks for the scalar fallback (a thread per row).
+        let v1 = std::env::var("H3_METAL_ATTN_V1").is_ok_and(|v| v == "1");
+        let (pipe, rows, threads) = if v1 {
+            (
+                self.pipeline("attention", "fw_attention", shaders::ATTENTION.to_string()),
+                64,
+                64,
+            )
+        } else {
+            (
+                self.pipeline(
+                    "attention_sg",
+                    "fw_attention_sg",
+                    shaders::ATTENTION.to_string(),
+                ),
+                8,
+                256,
+            )
+        };
         // One command buffer per chunk of (heads × 64-row tiles) whose
         // query-key products stay under `attn_chunk_work()`: a whole call at
         // 288p (56 heads, 5.4k rows and keys) ran past the GPU watchdog of a
         // virtual Mac (kIOGPUCommandBufferCallbackErrorTimeout), and every
         // later command buffer was dropped with it.
-        let tiles = sq.div_ceil(64);
-        let per_tile = 64 * sk.max(1) * d;
+        let tiles = sq.div_ceil(rows);
+        let per_tile = rows * sk.max(1) * d;
         let budget = attn_chunk_work();
         let (hc, tc) = if heads * tiles * per_tile <= budget {
             (heads, tiles)
@@ -901,7 +920,7 @@ impl Metal {
                     &p,
                     &[q, k, v, out],
                     (tn as u32, hn as u32, 1),
-                    (64, 1, 1),
+                    (threads, 1, 1),
                 );
                 if chunked {
                     self.flush();
