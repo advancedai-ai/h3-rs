@@ -21,7 +21,9 @@ tree fasth3-trim-8step-nvfp4  FastVideo/FastVideo-FastH3-Trim-Comfy  f66c13dc173
 note fasth3-trim-8step-nvfp4  the ComfyUI NVFP4 single file of Trim: --transformer DIR/fasth3-trim-8step-nvfp4/diffusion_models/fastvideo_fasth3_trim_8step_nvfp4.safetensors.
 tree fasth3-omni-8step-v1  FastVideo/FastVideo-FastH3-Omni-8-Step-V1  53e0d26a1691aa473b6262d8196a8feb2c297df0  main-20261112  transformer_ref/* scheduler/* audio_scheduler/* *.json
 tree longlive-plug/minimax-h3-few-step  Efficient-Large-Model/LongLive-Plug-MiniMax-H3-few-step  b3686f432d3f20d6d6462a91d4c09ba7f189c0a2  b3686f432d3f20d6d6462a91d4c09ba7f189c0a2  generator_lora.pt adapter_config.json
-note longlive-plug/minimax-h3-few-step  convert once (torch): scripts/reference/convert_longlive_plug.py writes generator_lora.safetensors beside the .pt; --variant-dir this tree.
+note longlive-plug/minimax-h3-few-step  the release (a torch pickle); h3-rs/plug4 is its conversion, which the variants take.
+tree h3-rs/plug4  -  -  b3686f4-20261211  generator_lora.safetensors sha256.txt
+note h3-rs/plug4  the plug's generator_lora.pt through scripts/reference/convert_longlive_plug.py (R2 only): --variant-dir DIR/h3-rs/plug4; for pika-plug4 link its generator_lora.safetensors beside pika-h3-flex's fl2va/ and ref2va/.
 tree longlive-plug/minimax-h3-cfg  Efficient-Large-Model/LongLive-Plug-MiniMax-H3-cfg  de1f4e8c7310917a7bf0417ff041abb8bb7b0927  de1f4e8c7310917a7bf0417ff041abb8bb7b0927  adapter_model.safetensors adapter_config.json SHA256SUMS.txt
 tree h3-turbo      lightx2v/Minimax-h3-Turbo  ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e  -  minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors minimax_h3_ref2v_turbo_4step_v0.1_bf16.safetensors minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors
 note h3-turbo      LightX2V's Turbo LoRAs (Hub only): --variant-dir DIR/h3-turbo; the -ref variants read transformer_ref from --model-dir (a folder of links to h3-base's entries and h3-ref2va's).
@@ -35,8 +37,8 @@ note h3-rs/tables  precomputed AdaLN tables (h3 0.2.0 adaln-tables; R2 only): --
 
 variant h3            h3-base
 variant h3-ref        h3-base h3-ref2va
-variant h3-plug4      h3-base longlive-plug/minimax-h3-few-step
-variant draft         h3-base longlive-plug/minimax-h3-few-step
+variant h3-plug4      h3-base h3-rs/plug4
+variant draft         h3-base h3-rs/plug4
 variant h3-cfg        h3-base longlive-plug/minimax-h3-cfg
 variant h3-turbo4     h3-base h3-turbo:minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors
 variant h3-turbo4-ref h3-base h3-ref2va h3-turbo:minimax_h3_ref2v_turbo_4step_v0.1_bf16.safetensors
@@ -47,6 +49,6 @@ variant fasth3-v2     h3-8step
 variant fasth3-trim   h3-base:tokenizer,text_encoder,audio_vae fasth3-trim-8step
 variant fasth3-omni   h3-base:tokenizer,text_encoder,vae,audio_vae h3-ref2va:processor fasth3-omni-8step-v1 h3-rs/tables:fasth3-omni*
 variant pika-flex     h3-base h3-ref2va pika-h3-flex
-variant pika-plug4    h3-base h3-ref2va pika-h3-flex longlive-plug/minimax-h3-few-step
+variant pika-plug4    h3-base h3-ref2va pika-h3-flex h3-rs/plug4
 variant longlive-h3   h3-base:tokenizer,text_encoder,vae,audio_vae longlive-h3 h3-rs/tables:longlive-h3*
 variant regen-2k      h3-base open-h3-regenerate-2k
