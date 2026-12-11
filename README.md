@@ -162,6 +162,28 @@ cargo build --release --features cuda      # + CUDA (no CUDA toolkit needed to b
 
 ### Download
 
+`h3 weights` knows which trees each variant reads (`crates/h3-cli/src/weights.tsv`,
+pinned revisions) and fetches them with weights-rs (parallel ranges, resume,
+SHA-256 for LFS files, a disk check first) into `DIR/<tree>/`, the volume's
+layout:
+
+```bash
+h3 weights list                                 # trees and what each variant needs
+h3 weights -v fasth3-v2 --dir /w                # what is on disk (no network)
+h3 weights fetch -v fasth3-v2 --dir /w          # from the Hub (HF_TOKEN for gated repos)
+h3 weights fetch -v longlive-h3 --dir /w --plan plan.json   # R2 trees through a presigned plan
+h3 weights verify --dir /w                      # sizes and SHA-256 of every recorded file
+h3 generate --variant fasth3-v2 --model-dir /w/h3-8step --variant-dir /w/h3-8step …
+```
+
+Trees that live in R2 alone (the stored MXFP8 DiT, the AdaLN tables) come only
+through a plan: `scripts/weights/plan.py TREE[@REV]… > plan.json`, run where
+the R2 credentials are, gives a JSON object of keys to presigned URLs (the
+box gets no key). With a plan, the trees it holds come from R2 and the rest
+from the Hub; without one, R2-only trees are skipped with a note.
+`h3-plug4`'s adapter still needs its one-time torch conversion
+(`scripts/reference/convert_longlive_plug.py`). By hand:
+
 ```bash
 huggingface-cli download MiniMaxAI/MiniMax-H3 \
     --include "vae/*" "audio_vae/*" "text_encoder/*" "tokenizer/*" "transformer/*" --local-dir h3

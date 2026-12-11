@@ -263,6 +263,15 @@ impl Shape {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// The weights each variant needs: what is on disk (`status`), `fetch`
+    /// from the Hub or R2 (a presigned plan), `verify`, `list`. Trees land at
+    /// DIR/<tree>/ (`--dir`, else $WEIGHTS_DIR, else ./weights); `h3 weights
+    /// --help` for the flags.
+    #[command(disable_help_flag = true)]
+    Weights {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Memory plan for a device, before allocating anything.
     Plan {
         #[command(flatten)]
@@ -838,10 +847,15 @@ fn sampler_plan(v: &Variant) -> Result<SamplerPlan> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::Weights { args } = &cli.cmd {
+        let table = weights::trees::Table::parse(include_str!("weights.tsv"))?;
+        std::process::exit(weights::trees::run("h3", args, &table)?);
+    }
     if matches!(cli.cmd, Cmd::Check { .. } | Cmd::Plan { .. }) {
         ALLOW_SW.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     match cli.cmd {
+        Cmd::Weights { .. } => unreachable!("handled above"),
         Cmd::Plan {
             model,
             shape,
@@ -2194,5 +2208,28 @@ mod tests {
             unreachable!()
         };
         assert!(shape.resolve(&v).is_err());
+    }
+}
+
+#[cfg(test)]
+mod weights_table {
+    /// The table parses, and every variant it names is one of h3's
+    /// (`draft` and `h3-ref` are its aliases for a fetch).
+    #[test]
+    fn names_h3_variants() {
+        let t = weights::trees::Table::parse(include_str!("weights.tsv")).unwrap();
+        let names = h3_core::variant::Variant::names();
+        for (v, _) in &t.variants {
+            assert!(
+                names.contains(v) || ["draft", "h3-ref"].contains(&v.as_str()),
+                "{v} is not an h3 variant"
+            );
+        }
+        for v in &names {
+            assert!(
+                t.variants.iter().any(|(n, _)| n == v),
+                "variant {v} has no weights entry"
+            );
+        }
     }
 }
