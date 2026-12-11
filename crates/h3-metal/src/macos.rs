@@ -56,7 +56,7 @@ fn batch() -> usize {
 /// after it leaves its outputs untouched, which a run would otherwise turn
 /// into a silent grey clip.
 #[allow(unexpected_cfgs)] // objc 0.2 macros test `feature = "cargo-clippy"`
-fn check(cb: &metal::CommandBufferRef) {
+fn check(cb: &metal::CommandBufferRef, kernels: &[String]) {
     use metal::objc::{msg_send, runtime::Object, sel, sel_impl};
     if cb.status() != metal::MTLCommandBufferStatus::Error {
         return;
@@ -77,8 +77,19 @@ fn check(cb: &metal::CommandBufferRef) {
             format!("code {code}: {text}")
         }
     };
+    let mut seen: Vec<(&str, usize)> = Vec::new();
+    for k in kernels {
+        match seen.iter_mut().find(|(n, _)| *n == k.as_str()) {
+            Some(e) => e.1 += 1,
+            None => seen.push((k.as_str(), 1)),
+        }
+    }
+    let list: Vec<String> = seen.iter().map(|(n, c)| format!("{n} ×{c}")).collect();
     panic!(
-        "Metal command buffer failed ({msg}); its work and everything queued after it did not run"
+        "Metal command buffer failed ({msg}); its work and everything queued after it did not run. \
+         It held {} dispatches: {} (H3_METAL_BATCH=1 isolates one)",
+        kernels.len(),
+        list.join(", ")
     );
 }
 /// Max threadgroups per dispatch dimension.
@@ -148,6 +159,8 @@ struct Pending {
     cmdbuf: Option<CommandBuffer>,
     enc: Option<ComputeCommandEncoder>,
     n: usize,
+    /// The recorded dispatches' kernels and grids, named in a failure.
+    kernels: Vec<String>,
 }
 
 struct Inner {
@@ -158,7 +171,9 @@ struct Inner {
     pending: Mutex<Pending>,
     /// Committed command buffers not yet waited for (completed ones are
     /// checked and dropped as new ones are committed).
-    inflight: Mutex<Vec<CommandBuffer>>,
+    inflight: Mutex<Vec<(CommandBuffer, Vec<String>)>>,
+    /// Pipeline state (by pointer) -> its cache key, to name kernels.
+    names: Mutex<HashMap<usize, String>>,
 }
 
 pub struct Metal {
@@ -195,8 +210,10 @@ impl Metal {
                     cmdbuf: None,
                     enc: None,
                     n: 0,
+                    kernels: Vec::new(),
                 }),
                 inflight: Mutex::new(Vec::new()),
+                names: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -235,6 +252,10 @@ impl Metal {
             .new_compute_pipeline_state_with_function(&fun)
             .unwrap_or_else(|e| panic!("metal: pipeline {key}: {e}"));
         map.insert(key.to_string(), p.clone());
+        self.inner.names.lock().unwrap().insert(
+            &*p as *const metal::ComputePipelineStateRef as usize,
+            key.to_string(),
+        );
         p
     }
 
@@ -360,15 +381,26 @@ impl Metal {
             MTLSize::new(groups.0 as u64, groups.1 as u64, groups.2 as u64),
             MTLSize::new(threads.0 as u64, threads.1 as u64, threads.2 as u64),
         );
+        let name = self
+            .inner
+            .names
+            .lock()
+            .unwrap()
+            .get(&(&**pipe as *const metal::ComputePipelineStateRef as usize))
+            .cloned()
+            .unwrap_or_else(|| "?".into());
+        pend.kernels
+            .push(format!("{name}[{}x{}x{}]", groups.0, groups.1, groups.2));
         pend.n += 1;
         if pend.n >= batch() {
             let enc = pend.enc.take().unwrap();
             let cb = pend.cmdbuf.take().unwrap();
+            let kernels = std::mem::take(&mut pend.kernels);
             pend.n = 0;
             drop(pend);
             enc.end_encoding();
             cb.commit();
-            self.committed(cb);
+            self.committed(cb, kernels);
         }
     }
 
@@ -377,37 +409,38 @@ impl Metal {
         let mut pend = self.inner.pending.lock().unwrap();
         let enc = pend.enc.take();
         let cb = pend.cmdbuf.take();
+        let kernels = std::mem::take(&mut pend.kernels);
         pend.n = 0;
         drop(pend);
         if let (Some(enc), Some(cb)) = (enc, cb) {
             enc.end_encoding();
             cb.commit();
-            self.committed(cb);
+            self.committed(cb, kernels);
         }
     }
 
     /// Track a committed command buffer; check the finished ones.
-    fn committed(&self, cb: CommandBuffer) {
+    fn committed(&self, cb: CommandBuffer, kernels: Vec<String>) {
         use metal::MTLCommandBufferStatus as S;
         let mut v = self.inner.inflight.lock().unwrap();
-        v.retain(|c| {
+        v.retain(|(c, k)| {
             let st = c.status();
             if matches!(st, S::Completed | S::Error) {
-                check(c);
+                check(c, k);
                 false
             } else {
                 true
             }
         });
-        v.push(cb);
+        v.push((cb, kernels));
     }
 
     /// Wait for every submitted command buffer and check each.
     fn wait_last(&self) {
         let v = std::mem::take(&mut *self.inner.inflight.lock().unwrap());
-        for c in &v {
+        for (c, k) in &v {
             c.wait_until_completed();
-            check(c);
+            check(c, k);
         }
     }
 }
@@ -1347,7 +1380,7 @@ impl Backend for Metal {
         );
         enc.end_encoding();
         cb.commit();
-        self.committed(cb);
+        self.committed(cb, vec![format!("blit copy {len} words")]);
     }
 
     fn fill(&self, buf: &MBuf, off: usize, len: usize, value: f32) {

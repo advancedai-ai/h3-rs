@@ -205,3 +205,15 @@ jobs:
             tables-time.txt
           if-no-files-found: warn
           retention-days: 30
+
+      # WarpBuild does not save a persistent disk while a macOS local
+      # snapshot exists: drop them so the next run keeps the weights.
+      - name: Clear local snapshots
+        if: always()
+        run: |
+          tmutil listlocalsnapshots / || true
+          for s in $(tmutil listlocalsnapshotdates / 2>/dev/null | grep -E '^[0-9]'); do
+            sudo tmutil deletelocalsnapshots "$s" || true
+          done
+          tmutil listlocalsnapshots / || true
+          df -h / || true
