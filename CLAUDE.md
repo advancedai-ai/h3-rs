@@ -67,6 +67,25 @@ State and invariants only; the reasoning is in `docs/design.md`.
   parity; 3 dense first steps 124.0 / 116.8 against 118.0 / 109.6 s; V2
   at ComfyUI's budget 44.7 s denoise (dense steps 8.1 s, sparse 4.6 s),
   still behind V2 at keep 20 % (42.2 s), which stays the recipe.
+- No host wait in the step loop (fastvideo-rs's lazy step events,
+  `docs/perf/h3-denoise-graphs.md` there): small compute-stream uploads and
+  every `write` go through a pinned ring (ltx-rs's, 128 MB, sources ≤ 32
+  MB, checked before the prefetch bounce buffer; `H3_CUDA_NO_PIN=1` turns
+  both off) instead of a pageable copy + stream sync each, and the
+  `generate` / `regen2k` loops record an event per step (`Backend::mark`,
+  `clock::StepClock`; `H3_STEP_SYNC=1` restores the sync per step). The
+  chunked sampler draws its fresh noise before reading the pass back (same
+  draws, same order). On an RTX PRO 6000 Server Edition (`docs/runs/2026-12-10-runpod-pro6000-lazy-steps`):
+  LongLive-H3 clips byte-identical with and without both switches; V2's
+  `H3_STEP_SYNC=1` alone byte-identical, `H3_CUDA_NO_PIN=1` flips a
+  first-call MXFP8 whole / split choice (49.8 dB) and is byte-identical
+  with `H3_CUDA_MX_SPLIT_MIN` set; denoise unchanged (35.9 s), V2 decode
+  6.1–6.2 s against 6.8–7.4 s without the ring; 205 / 205 checks, also
+  under `H3_STREAM_STRESS=1`. Measured and not kept: a head_split with
+  four channels per lane (`hd = 128`) ran 0.748 against 0.759 ms per V2
+  call (~1 TB/s already), 0.08 s of the denoise
+  (`docs/runs/2026-12-10-runpod-pro6000-round2`): a gain there needs the
+  QK norm and RoPE in the QKV GEMM's epilogue.
 - MXFP8 (`--weights mxfp8`, `quant::Mxfp8`): W8A8, E4M3 codes with one E8M0
   scale per 32 input columns in cuBLASLt's `VEC32_UE8M0` swizzle
   (`mx_scale_offset`, rows padded to 128, groups to 4), the E4M3 / E8M0
