@@ -4,7 +4,9 @@
 // kernel; Metal v1 does not port flash3 — see docs/metal.md). GQA (query
 // head h reads KV head h / group) and the causal mask (j > i + sk - sq).
 // Output has heads merged ([sq, heads*d]). Params: heads, group, sq, sk,
-// d, scale bits, causal. head_dim <= 128. BK = 16.
+// d, scale bits, causal, first head, first 64-row tile (the host splits a
+// long call into chunks, one command buffer each, under the GPU watchdog).
+// head_dim <= 128. BK = 16.
 kernel void fw_attention(
     constant uint *p [[buffer(0)]],
     device float *q [[buffer(1)]],
@@ -16,9 +18,9 @@ kernel void fw_attention(
 {
     threadgroup float ks[2048];
     threadgroup float vs[2048];
-    uint h = wid.y;
+    uint h = wid.y + p[7];
     uint kh = h / p[1];
-    uint i = wid.x * 64u + lid.x;
+    uint i = (wid.x + p[8]) * 64u + lid.x;
     bool live = i < p[2];
     uint d = p[4];
     float qr[128];

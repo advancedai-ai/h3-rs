@@ -40,6 +40,20 @@ use std::sync::{Arc, Mutex};
 /// Submit after this many recorded dispatches (`H3_METAL_BATCH` overrides).
 const BATCH: usize = 64;
 
+/// Query-key multiply-adds (64 rows × keys × head dim per tile) one
+/// attention command buffer may hold (`H3_METAL_ATTN_WORK`, default 2^31,
+/// about 1/100 of a 288p call).
+fn attn_chunk_work() -> usize {
+    static W: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("H3_METAL_ATTN_WORK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &usize| n > 0)
+            .unwrap_or(1 << 31)
+    })
+}
+
 fn batch() -> usize {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
@@ -849,23 +863,53 @@ impl Metal {
         assert!(d <= 128, "attention kernel supports head_dim <= 128");
         assert!(heads.is_multiple_of(kv_heads));
         let pipe = self.pipeline("attention", "fw_attention", shaders::ATTENTION.to_string());
-        let p = [
-            heads as u32,
-            (heads / kv_heads) as u32,
-            sq as u32,
-            sk as u32,
-            d as u32,
-            (1.0 / (d as f32).sqrt()).to_bits(),
-            causal as u32,
-            0,
-        ];
-        self.dispatch(
-            &pipe,
-            &p,
-            &[q, k, v, out],
-            (sq.div_ceil(64) as u32, heads as u32, 1),
-            (64, 1, 1),
-        );
+        // One command buffer per chunk of (heads × 64-row tiles) whose
+        // query-key products stay under `attn_chunk_work()`: a whole call at
+        // 288p (56 heads, 5.4k rows and keys) ran past the GPU watchdog of a
+        // virtual Mac (kIOGPUCommandBufferCallbackErrorTimeout), and every
+        // later command buffer was dropped with it.
+        let tiles = sq.div_ceil(64);
+        let per_tile = 64 * sk.max(1) * d;
+        let budget = attn_chunk_work();
+        let (hc, tc) = if heads * tiles * per_tile <= budget {
+            (heads, tiles)
+        } else if tiles * per_tile <= budget {
+            ((budget / (tiles * per_tile)).max(1), tiles)
+        } else {
+            (1, (budget / per_tile).clamp(1, tiles))
+        };
+        let chunked = hc < heads || tc < tiles;
+        let mut h0 = 0;
+        while h0 < heads {
+            let hn = hc.min(heads - h0);
+            let mut t0 = 0;
+            while t0 < tiles {
+                let tn = tc.min(tiles - t0);
+                let p = [
+                    heads as u32,
+                    (heads / kv_heads) as u32,
+                    sq as u32,
+                    sk as u32,
+                    d as u32,
+                    (1.0 / (d as f32).sqrt()).to_bits(),
+                    causal as u32,
+                    h0 as u32,
+                    t0 as u32,
+                ];
+                self.dispatch(
+                    &pipe,
+                    &p,
+                    &[q, k, v, out],
+                    (tn as u32, hn as u32, 1),
+                    (64, 1, 1),
+                );
+                if chunked {
+                    self.flush();
+                }
+                t0 += tn;
+            }
+            h0 += hn;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -95,6 +95,9 @@ jobs:
       - name: Metal conformance check
         run: |
           "$CARGO_TARGET_DIR/release/h3" check --backend metal
+          # Again with every attention call split into one-tile command
+          # buffers (the chunked path real sizes take).
+          H3_METAL_ATTN_WORK=1 "$CARGO_TARGET_DIR/release/h3" check --backend metal 2>&1 | tail -3
 
       - name: Presigned plan (R2 credentials stay in this step)
         env:
