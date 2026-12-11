@@ -778,6 +778,13 @@ State and invariants only; the reasoning is in `docs/design.md`.
 - The tiny configs (`*Config::tiny*`) form one pipeline: `h3 serve --synthetic`
   and the checker run them end to end, and `config::tests::tiny_models_agree`
   pins their channel counts to each other. Change them together.
+- `h3 weights [status|fetch|verify|list]` is weights-rs's `trees` command
+  over `crates/h3-cli/src/weights.tsv` (tree → Hub repo at the revision R2
+  was published from, R2 revision folder, globs; variant → trees, `draft` /
+  `h3-ref` aliases; `weights_table::names_h3_variants` keeps it in step with
+  `Variant::names`). Trees land at `DIR/<tree>/` with a `.weights.tsv`
+  record; R2 only through a presigned plan (`scripts/weights/plan.py`, keys
+  → URLs; boxes never get a key). A new variant or tree means a table line.
 - Releases: semantic-release (`.releaserc.json`, tooling pinned in
   `package.json`) runs on every push to `main` (`release.yml`). Conventional
   Commits decide the version (`feat` minor, `fix` / `perf` / `revert` patch,
