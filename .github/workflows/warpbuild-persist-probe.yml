@@ -1,5 +1,5 @@
 # Probe: does a WarpBuild persistent disk restore at all? A marker file in
-# $HOME and its run id; re-run the run and see whether the marker is there.
+# $HOME and its run id; re-run the run and see whether the marker is there. (second run: a new push)
 name: warpbuild-persist-probe
 on:
   push:
