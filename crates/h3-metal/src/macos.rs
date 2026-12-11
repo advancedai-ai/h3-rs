@@ -37,8 +37,50 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
-/// Submit after this many recorded dispatches.
+/// Submit after this many recorded dispatches (`H3_METAL_BATCH` overrides).
 const BATCH: usize = 64;
+
+fn batch() -> usize {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        std::env::var("H3_METAL_BATCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &usize| n > 0)
+            .unwrap_or(BATCH)
+    })
+}
+
+/// Panic with the GPU's own message when a command buffer failed: Metal
+/// carries on after a failed buffer (a timeout or a fault), and the work
+/// after it leaves its outputs untouched, which a run would otherwise turn
+/// into a silent grey clip.
+#[allow(unexpected_cfgs)] // objc 0.2 macros test `feature = "cargo-clippy"`
+fn check(cb: &metal::CommandBufferRef) {
+    use metal::objc::{msg_send, runtime::Object, sel, sel_impl};
+    if cb.status() != metal::MTLCommandBufferStatus::Error {
+        return;
+    }
+    let msg = unsafe {
+        let err: *mut Object = msg_send![cb, error];
+        if err.is_null() {
+            "no error object".to_string()
+        } else {
+            let code: isize = msg_send![err, code];
+            let d: *mut Object = msg_send![err, localizedDescription];
+            let c: *const std::ffi::c_char = msg_send![d, UTF8String];
+            let text = if c.is_null() {
+                String::new()
+            } else {
+                std::ffi::CStr::from_ptr(c).to_string_lossy().into_owned()
+            };
+            format!("code {code}: {text}")
+        }
+    };
+    panic!(
+        "Metal command buffer failed ({msg}); its work and everything queued after it did not run"
+    );
+}
 /// Max threadgroups per dispatch dimension.
 const MAX_DIM: u32 = 65535;
 /// VSA coarse stage holds at most this many tiles.
@@ -114,7 +156,9 @@ struct Inner {
     pipelines: Mutex<HashMap<String, ComputePipelineState>>,
     dummy: MBuf,
     pending: Mutex<Pending>,
-    last: Mutex<Option<CommandBuffer>>,
+    /// Committed command buffers not yet waited for (completed ones are
+    /// checked and dropped as new ones are committed).
+    inflight: Mutex<Vec<CommandBuffer>>,
 }
 
 pub struct Metal {
@@ -152,7 +196,7 @@ impl Metal {
                     enc: None,
                     n: 0,
                 }),
-                last: Mutex::new(None),
+                inflight: Mutex::new(Vec::new()),
             }),
         })
     }
@@ -317,14 +361,14 @@ impl Metal {
             MTLSize::new(threads.0 as u64, threads.1 as u64, threads.2 as u64),
         );
         pend.n += 1;
-        if pend.n >= BATCH {
+        if pend.n >= batch() {
             let enc = pend.enc.take().unwrap();
             let cb = pend.cmdbuf.take().unwrap();
             pend.n = 0;
             drop(pend);
             enc.end_encoding();
             cb.commit();
-            *self.inner.last.lock().unwrap() = Some(cb);
+            self.committed(cb);
         }
     }
 
@@ -338,14 +382,32 @@ impl Metal {
         if let (Some(enc), Some(cb)) = (enc, cb) {
             enc.end_encoding();
             cb.commit();
-            *self.inner.last.lock().unwrap() = Some(cb);
+            self.committed(cb);
         }
     }
 
-    /// Wait for the last submitted command buffer, if any.
+    /// Track a committed command buffer; check the finished ones.
+    fn committed(&self, cb: CommandBuffer) {
+        use metal::MTLCommandBufferStatus as S;
+        let mut v = self.inner.inflight.lock().unwrap();
+        v.retain(|c| {
+            let st = c.status();
+            if matches!(st, S::Completed | S::Error) {
+                check(c);
+                false
+            } else {
+                true
+            }
+        });
+        v.push(cb);
+    }
+
+    /// Wait for every submitted command buffer and check each.
     fn wait_last(&self) {
-        if let Some(last) = self.inner.last.lock().unwrap().as_ref() {
-            last.wait_until_completed();
+        let v = std::mem::take(&mut *self.inner.inflight.lock().unwrap());
+        for c in &v {
+            c.wait_until_completed();
+            check(c);
         }
     }
 }
@@ -1285,7 +1347,7 @@ impl Backend for Metal {
         );
         enc.end_encoding();
         cb.commit();
-        *self.inner.last.lock().unwrap() = Some(cb);
+        self.committed(cb);
     }
 
     fn fill(&self, buf: &MBuf, off: usize, len: usize, value: f32) {
