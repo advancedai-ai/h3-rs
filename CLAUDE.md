@@ -312,8 +312,12 @@ State and invariants only; the reasoning is in `docs/design.md`.
   staging is what pays. EU-RO-1 stock is intermittent
   for every card: hunt with a retry loop, never two pods on the volume at
   once. Without the volume (`pod.py GPU - - …`: no volume and no
-  `dataCenterId`, any data centre with stock) the boot fetches the
-  `H3_R2="TREE[@REV][:SUB,…] …"` trees from `fv-weights/weights/<TREE>/`
+  `dataCenterId`, any data centre with stock) the boot runs the binary's
+  own `h3 weights fetch $H3_WEIGHTS --dir /w --plan …` (`-v VARIANT`,
+  `--tree …`; R2 through a plan of the table's pins presigned by
+  `make_boot.py`, the rest from the Hub; `H3_WEIGHTS_TABLE` for another
+  engine's binary and table; the Vast boot takes `H3_WEIGHTS` too), and
+  for trees no table names the `H3_R2="TREE[@REV][:SUB,…] …"` trees from `fv-weights/weights/<TREE>/`
   (the newest revision folder unless pinned; folders wrapping one more
   folder are nested trees) onto `/w/<TREE>` with weights-rs's `weights
   plan -j 32` before READY, curl per file if that fails
@@ -363,8 +367,9 @@ State and invariants only; the reasoning is in `docs/design.md`.
   merges as before; the branch costs ~0.6 s of a 7.0 s plug forward on the
   Server Edition, and Pika's FL2VA clip moves 28.6 dB with it (its delta
   survived the merge far better). `h3-plug4` is the base with LongLive-Plug's four-step
-  adapter (convert `generator_lora.pt` with
-  `scripts/reference/convert_longlive_plug.py`) on Pika's renoise rule over
+  adapter (`generator_lora.pt` converted by
+  `scripts/reference/convert_longlive_plug.py`, published as R2
+  `h3-rs/plug4/b3686f4-20261211/`, the `h3-rs/plug4` tree) on Pika's renoise rule over
   linspace(1, 0, 5) shifted 12 / 3, no CFG; a variant's missing adapter is
   an error: on the Server Edition with `--weights mxfp8 --decoder-weights
   mxfp8 --pv8` it makes a photographic clip in 34.7 s after load (4 × 7.0 s
@@ -784,7 +789,8 @@ State and invariants only; the reasoning is in `docs/design.md`.
   `h3-ref` aliases; `weights_table::names_h3_variants` keeps it in step with
   `Variant::names`). Trees land at `DIR/<tree>/` with a `.weights.tsv`
   record; R2 only through a presigned plan (`scripts/weights/plan.py`, keys
-  → URLs; boxes never get a key). A new variant or tree means a table line.
+  → URLs, `-v` / `--tree` against the table; boxes never get a key). The
+  boot scripts call it through `H3_WEIGHTS`. A new variant or tree means a table line.
 - Releases: semantic-release (`.releaserc.json`, tooling pinned in
   `package.json`) runs on every push to `main` (`release.yml`). Conventional
   Commits decide the version (`feat` minor, `fix` / `perf` / `revert` patch,

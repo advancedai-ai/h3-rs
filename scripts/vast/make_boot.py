@@ -9,7 +9,9 @@ binary from `<run>/BIN_KEY`, starts pulling every `prefix=dest` weight set of
 background (R2 egress is free; Vast bills the download per GB; `/w/weights.done`
 appears when all are in; it is one ranged, parallel, resumable transfer by
 weights-rs's static `weights` CLI, its GitHub release or a build uploaded to
-`<run>/bin/weights`, else one curl per file), then runs `<run>/cmd/N.sh` for
+`<run>/bin/weights`, else one curl per file; with `H3_WEIGHTS="-v VARIANT
+[--tree TREE…]"` the h3 binary's own `weights fetch` instead, trees at
+/w/<tree>, R2 through a presigned plan of its table's pins), then runs `<run>/cmd/N.sh` for
 N = 1..40 as they appear, uploading `<run>/out/N.log` after each. Commands that need weights
 wait for the marker. The X11/GL libraries matter: without them NVIDIA's
 Vulkan ICD (libGLX_nvidia) fails to load and wgpu silently falls back to
@@ -21,7 +23,11 @@ run = os.environ["H3_RUN"]; B = os.environ.get("H3_BUCKET", "h3-runs"); EXP = 6 
 # Mirror of the MiniMaxAI/MiniMax-H3 tree (vae/, audio_vae/, text_encoder/,
 # tokenizer/) plus the variant's transformer under <SRC>/<variant>/; populate
 # the bucket once with `huggingface-cli download` + `rr.py upload`.
-SETS = [kv.split("=", 1) for kv in os.environ.get("H3_WEIGHT_SETS", "weights/minimax-h3/=/w/h3").split(",") if kv]
+# H3_WEIGHTS="-v VARIANT [--tree TREE[:GLOB,…]]" runs the engine's own `h3 weights
+# fetch ARGS --dir /w` in the background instead (trees at /w/<tree>, R2 through a
+# presigned plan of the table's pins, H3_WEIGHTS_TABLE for another engine's table).
+wargs = os.environ.get("H3_WEIGHTS", "").split()
+SETS = [kv.split("=", 1) for kv in os.environ.get("H3_WEIGHT_SETS", "" if wargs else "weights/minimax-h3/=/w/h3").split(",") if kv]
 get = lambda b, k: s3.generate_presigned_url("get_object", Params={"Bucket": b, "Key": k}, ExpiresIn=EXP)
 put = lambda k: s3.generate_presigned_url("put_object", Params={"Bucket": B, "Key": k}, ExpiresIn=EXP)
 files = []
@@ -41,6 +47,16 @@ try:
 except Exception:
     wbin_url, wbin_from = (WURL or None), WURL
 print("weights CLI: " + (wbin_from if wbin_url else "none (curl per file)"), file=sys.stderr)
+engine_fetch, plan_json = "", ""
+if wargs:
+    import importlib.util, json
+    spec = importlib.util.spec_from_file_location("wplan", os.path.join(os.path.dirname(__file__), "..", "weights", "plan.py"))
+    wplan = importlib.util.module_from_spec(spec); spec.loader.exec_module(wplan)
+    plan_json = json.dumps(wplan.table_plan(s3, os.environ.get("H3_WEIGHTS_TABLE", wplan.TABLE), wargs, hours=8))
+    a = " ".join(shlex.quote(x) for x in wargs)
+    wf = f"/w/h3-bin weights fetch {a} --dir /w --plan /root/plan.json -j 32 --progress 30"
+    # A second run fetches only what the first left (ranges are recorded).
+    engine_fetch = f"{{ {wf} || {{ echo 'weights fetch failed: once more'; {wf}; }} || echo 'FAILED weights fetch'; /w/h3-bin weights {a} --dir /w; }}; "
 N = 40
 L = ["#!/bin/bash", "set -u", "LOG=/root/boot.log", "exec >>$LOG 2>&1",
      f"LOGPUT={shlex.quote(put(run + '/boot.log'))}",
@@ -52,15 +68,17 @@ L = ["#!/bin/bash", "set -u", "LOG=/root/boot.log", "exec >>$LOG 2>&1",
      "libx11-6 libxext6 libegl1 libgl1 libglvnd0 >/dev/null && echo 'apt ok'",
      "mkdir -p /w",
      f"curl -sf -o /w/h3-bin {shlex.quote(get(B, run + '/' + sys.argv[1]))} && chmod +x /w/h3-bin && echo 'binary ok'",
+     "(umask 077; cat > /root/plan.json) <<'EOF3'", plan_json, "EOF3",
      "cat > /root/files.txt <<'EOF2'"]
 L += [f"{u} {z} {p}" for u, z, p in files]
 L += ["EOF2",
-      ("(T0=$(date +%s); "
+      ("(T0=$(date +%s); [ -s /root/files.txt ] && { "
        # Any failure of the CLI falls back to curl per file, skipping files already at their size.
        + (f"{{ curl -sfL -o /w/weights {shlex.quote(wbin_url)} && chmod +x /w/weights && "
           "{ /w/weights plan /root/files.txt -j 32 --progress 30 || { echo 'FAILED weights plan: curl per file'; false; }; }; } || " if wbin_url else "")
        + "xargs -P 8 -n 3 sh -c '[ \"$(stat -c %s \"$2\" 2>/dev/null)\" = \"$1\" ] || "
-         "{ mkdir -p \"$(dirname \"$2\")\" && curl -sf --retry 5 -o \"$2\" \"$0\"; } || echo \"FAILED $2\"' < /root/files.txt; "
+         "{ mkdir -p \"$(dirname \"$2\")\" && curl -sf --retry 5 -o \"$2\" \"$0\"; } || echo \"FAILED $2\"' < /root/files.txt; }; "
+       + engine_fetch +
       'echo "weights $(du -sh /w | cut -f1) in $(( $(date +%s) - T0 ))s"; touch /w/weights.done) &'),
       'up $LOG "$LOGPUT"', "echo READY",
       "CMD=(" + " ".join(shlex.quote(get(B, f"{run}/cmd/{i}.sh")) for i in range(1, N + 1)) + ")",

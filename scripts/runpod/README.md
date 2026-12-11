@@ -24,7 +24,24 @@ the volume the mmap loader reads at 0.2 GB/s
 (`docs/runs/2026-11-13-runpod-pro6000-stage`).
 
 Without the volume (`pod.py GPU - - NAME start.txt DISK`: no volume, no
-`dataCenterId`, so any data centre with stock), name the trees for R2:
+`dataCenterId`, so any data centre with stock), name what the run needs as
+`h3 weights fetch` arguments:
+
+    H3_WEIGHTS="-v fasth3-v2 --tree h3-8step-mxfp8 --tree h3-rs/tables" \
+      python3 scripts/runpod/make_boot.py h3-bin > start.txt
+
+The boot runs the uploaded binary's own `/w/h3-bin weights fetch ARGS --dir
+/w --plan /root/plan.json -j 32` before READY (a second run if the first
+fails: it resumes from the recorded ranges), then `h3 weights ARGS` prints
+the state. `make_boot.py` presigns (8 h) every key of the R2 trees the
+table pins for those names (`scripts/weights/plan.py`, which the boot
+imports); trees with no R2 copy come from the Hub on the pod. The trees land
+at `/w/<tree>/`, as on the volume, each with its `.weights.tsv` record.
+`H3_WEIGHTS_TABLE` names another engine's table when BIN_KEY is that
+engine's binary (longlive-rs's rounds:
+`H3_WEIGHTS="-v longlive2" H3_WEIGHTS_TABLE=../longlive-rs/crates/longlive-cli/src/weights.tsv`).
+
+Trees no table names (other R2 folders) go through `H3_R2`:
 
     H3_R2="h3-8step-mxfp8 h3-8step:text_encoder,tokenizer,vae,audio_vae" \
       python3 scripts/runpod/make_boot.py h3-bin > start.txt
@@ -40,7 +57,7 @@ it the revision folder with the newest object is taken (folders that only
 wrap one more folder are nested trees, e.g. `h3-base/text_encoder_fp8`).
 `TREE:SUB,…` keeps only those top-level entries. The boot decides by
 itself: `/workspace/weights` present means the volume (links, `H3_STAGE`;
-`H3_R2` ignored), else the R2 plan. Trees that only live on the volume
+`H3_R2` and `H3_WEIGHTS` ignored), else `H3_R2` then `H3_WEIGHTS`. Trees that only live on the volume
 (the fox assets and AdaLN tables under `h3-rs/`) go through `rr.py upload`
 instead. `make_boot.py … --dry-run` writes `/tmp/h3-runpod-boot.sh` and
 prints the plan's keys and paths without uploading anything.
