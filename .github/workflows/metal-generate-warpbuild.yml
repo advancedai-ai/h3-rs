@@ -172,7 +172,7 @@ jobs:
             --weights "$WEIGHTS" --stream-blocks --ffn-chunk 4096 \
             --encoder stream --encoder-weights int8 --prompt-cache "$W/prompt-cache" \
             --tier "$TIER" --frames "$FRAMES" --seed 7 \
-            --prompt "$PROMPT" "${extra[@]}" --out out.y4m 2> >(tee generate-log.txt >&2)
+            --prompt "$PROMPT" ${extra[@]+"${extra[@]}"} --out out.y4m 2> >(tee generate-log.txt >&2)
           ls -l out.y4m out.wav
 
       - name: Upload clip
